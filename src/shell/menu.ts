@@ -121,8 +121,12 @@ async function nativeItems(items: Entry[], onError: (e: unknown) => void): Promi
   return out;
 }
 
-/** Build the macOS app menu (first menu = the app's name) from the same data. */
-export async function setNativeMenu(appName: string, menus: MenuDef[], onError: (e: unknown) => void) {
+/**
+ * Build the macOS app menu (first menu = the app's name) from the same data.
+ * macOS's own Quit ends the app without asking anything: an app that may have
+ * unsaved work passes `quit`, which asks first.
+ */
+export async function setNativeMenu(appName: string, menus: MenuDef[], onError: (e: unknown) => void, quit?: () => Promise<void>) {
   const appMenu = await Submenu.new({
     text: appName,
     items: [
@@ -130,7 +134,9 @@ export async function setNativeMenu(appName: string, menus: MenuDef[], onError: 
       await PredefinedMenuItem.new({ item: "HideOthers" }),
       await PredefinedMenuItem.new({ item: "ShowAll" }),
       await PredefinedMenuItem.new({ item: "Separator" }),
-      await PredefinedMenuItem.new({ item: "Quit" }),
+      quit
+        ? await MenuItem.new({ id: "app-quit", text: `Quit ${appName}`, accelerator: "CmdOrCtrl+Q", action: () => void quit().catch(onError) })
+        : await PredefinedMenuItem.new({ item: "Quit" }),
     ],
   });
   const rest: Submenu[] = [];
