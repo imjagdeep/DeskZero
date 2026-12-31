@@ -4,8 +4,9 @@
 // the usual preview and can be undone.
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CleanupSheet } from "../components/CleanupSheet";
+import { useSheet } from "../components/Common";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { PreviewSheet } from "../components/PreviewSheet";
 import { RenameSheet } from "../components/RenameSheet";
@@ -34,11 +35,11 @@ import {
   UpIcon,
 } from "../components/Icons";
 import { api, errorText } from "../lib/api";
-import { dateTime, fileName, humanSize } from "../lib/format";
-import { createStore, openPreview, refreshConfig, toast, toastError, usePreview } from "../lib/store";
+import { dateTime, fileName, humanSize, plural } from "../lib/format";
+import { createStore, openPreview, toast, toastError, updateSettings, usePreview } from "../lib/store";
 import type { BrowseItem, Category, Outcome, PlannedOp, Settings } from "../lib/types";
-import { canUndo, record, undoLast, useUndoVersion } from "../lib/undo";
-import { textFieldFocused } from "../shell/shell";
+import { canUndo, record, toastUndo, undoLast, useUndoVersion } from "../lib/undo";
+import { textFieldFocused, useZoom } from "../shell/shell";
 
 /** Where the browser is: a folder, optionally narrowed to one kind of file. */
 export interface Location {
@@ -90,6 +91,25 @@ function dateGroup(iso: string | null, now = new Date()): string {
   if (t >= startOfToday - 30 * day) return "Previous 30 days";
   if (d.getFullYear() === now.getFullYear()) return "Earlier this year";
   return "Older";
+}
+
+/** What the list is sorted by; a click on a column of the list view. */
+const SORTS = ["name", "kind", "date", "size"] as const;
+type SortKey = (typeof SORTS)[number];
+/** Numbers count as numbers, like Finder and Explorer: photo 2 before photo 10. */
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function sortItems(list: BrowseItem[], key: SortKey, down: boolean, sizes: Record<string, number>): BrowseItem[] {
+  const size = (i: BrowseItem) => (i.is_dir || i.is_package ? (sizes[i.path] ?? 0) : i.size_bytes);
+  const by = (a: BrowseItem, b: BrowseItem) =>
+    key === "size"
+      ? size(a) - size(b)
+      : key === "date"
+        ? Date.parse(a.modified ?? "1970-01-01") - Date.parse(b.modified ?? "1970-01-01")
+        : key === "kind"
+          ? names.compare(kindOf(kindKey(a)).label, kindOf(kindKey(b)).label)
+          : 0;
+  return [...list].sort((a, b) => by(a, b) * (down ? -1 : 1) || names.compare(a.name, b.name) * (key === "name" && down ? -1 : 1));
 }
 
 /** One tile or row on screen. */
@@ -156,8 +176,6 @@ export function focusBrowserSearch(tries = 10) {
   } else if (tries > 0) requestAnimationFrame(() => focusBrowserSearch(tries - 1));
 }
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
-
 export function Browse({
   loc,
   go,
@@ -177,7 +195,9 @@ export function Browse({
   platform: string;
   settings: Settings;
 }) {
-  const [items, setItems] = useState<BrowseItem[] | null>(null);
+  const [loaded, setLoaded] = useState<{ path: string; list: BrowseItem[] } | null>(null);
+  // Never the previous folder's files under the new folder's name.
+  const items = loaded?.path === loc.path ? loaded.list : null;
   const [error, setError] = useState<string | null>(null);
   const [sizes, setSizes] = useState<Record<string, number>>({});
   const [icons, setIcons] = useState<Record<string, string>>({});
@@ -185,9 +205,17 @@ export function Browse({
   const [space, setSpace] = useState<[number, number] | null>(null);
   const [grouping, setGrouping] = useState<Grouping>(() => pref("dz.grouping", "kind", ["none", "kind", "date"] as const));
   const [view, setView] = useState<View>(() => pref("dz.view", "grid", ["grid", "list"] as const));
+  const [sort, setSort] = useState<SortKey>(() => pref("dz.sort", "name", SORTS));
+  const [sortDown, setSortDown] = useState(() => pref("dz.sortdir", "up", ["up", "down"] as const) === "down");
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const anchor = useRef<string | null>(null);
+  /** Where the arrow keys are: the moving end of a Shift+arrow selection. */
+  const lead = useRef<string | null>(null);
+  /** A folder just made from inside a kind group, to be named once shown. */
+  const nameNext = useRef<string | null>(null);
+  const typed = useRef({ text: "", at: 0 });
+  const zoom = useZoom();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirmTrash, setConfirmTrash] = useState<string[] | null>(null);
@@ -221,8 +249,8 @@ export function Browse({
       .listFolder(loc.path, settings.show_hidden)
       .then((list) => {
         if (!live) return;
-        setItems(list);
-        const dirs = list.filter((i) => i.is_dir).map((i) => i.path);
+        setLoaded({ path: loc.path, list });
+        const dirs = list.filter((i) => i.is_dir || i.is_package).map((i) => i.path);
         if (dirs.length && settings.folder_sizes) {
           api
             .folderSizes(dirs)
@@ -232,7 +260,7 @@ export function Browse({
       })
       .catch((e) => {
         if (!live) return;
-        setItems([]);
+        setLoaded({ path: loc.path, list: [] });
         setError(errorText(e));
       });
     api
@@ -245,16 +273,20 @@ export function Browse({
   }, [loc.path, reload, undoVersion, settings.show_hidden, settings.folder_sizes]);
 
   useEffect(() => {
+    const fresh = nameNext.current;
+    nameNext.current = null;
     setFilter("");
-    setSelected(new Set());
-    setRenaming(null);
-    anchor.current = null;
+    setSelected(new Set(fresh ? [fresh] : []));
+    setRenaming(fresh);
+    anchor.current = lead.current = null;
+    // The keys work right away, also after the clicked folder has gone.
+    if (!root.current?.contains(document.activeElement) && !document.querySelector(".modal")) root.current?.focus();
   }, [loc.path, loc.kind]);
 
   const needle = filter.trim().toLowerCase();
   const visible = useMemo(
-    () => (items ?? []).filter((i) => !needle || i.name.toLowerCase().includes(needle)),
-    [items, needle],
+    () => sortItems((items ?? []).filter((i) => !needle || i.name.toLowerCase().includes(needle)), sort, sortDown, sizes),
+    [items, needle, sort, sortDown, sizes],
   );
   const folders = visible.filter((i) => i.is_dir);
   const files = visible.filter((i) => !i.is_dir);
@@ -342,7 +374,7 @@ export function Browse({
   if (deepHits.length) {
     sections.push({
       title: deepHits.length >= 2000 ? "In sub-folders (first 2000)" : "In sub-folders",
-      entries: deepHits.map((item) => ({ type: "file", item })),
+      entries: sortItems(deepHits, sort, sortDown, sizes).map((item) => ({ type: "file", item })),
     });
   }
   const flat = sections.flatMap((s) => s.entries);
@@ -368,7 +400,7 @@ export function Browse({
         return;
       }
     }
-    anchor.current = id;
+    anchor.current = lead.current = id;
     if (toggle) {
       setSelected((s) => {
         const next = new Set(s);
@@ -396,7 +428,12 @@ export function Browse({
       const name = platform === "macos" ? "untitled folder" : platform === "windows" ? "New folder" : "New Folder";
       const made = await api.newFolder(loc.path, name);
       void record({ kind: "created", label: "New folder", paths: [made] });
-      if (loc.kind) go({ path: loc.path, kind: null });
+      if (loc.kind) {
+        nameNext.current = made;
+        go({ path: loc.path, kind: null });
+        return refresh();
+      }
+      setFilter(""); // a search would hide it
       refresh();
       setSelected(new Set([made]));
       setRenaming(made);
@@ -430,7 +467,7 @@ export function Browse({
 
   async function copyInto(paths: string[], dest: string) {
     const r = await api.copyItems(paths, dest);
-    if (r.done.length) void record({ kind: "created", label: "Copied", paths: r.done });
+    if (r.done.length) await record({ kind: "created", label: "Copied", paths: r.done });
     report("copied", r);
   }
 
@@ -462,7 +499,7 @@ export function Browse({
   }
 
   function report(verb: string, r: Outcome) {
-    if (r.done.length) toast(`${plural(r.done.length, "item")} ${verb} · ${mac ? "⌘" : "Ctrl+"}Z to undo`);
+    if (r.done.length) void toastUndo(`${plural(r.done.length, "item")} ${verb}`);
     for (const [path, err] of r.failed.slice(0, 3)) toast(`${fileName(path)}: ${err}`, true);
   }
 
@@ -475,9 +512,15 @@ export function Browse({
   async function doTrash(paths: string[]) {
     setConfirmTrash(null);
     try {
-      await api.trashItems(paths);
-      void record({ kind: "trashed", paths });
-      toast(`${plural(paths.length, "item")} moved to the ${binName}`);
+      const r = await api.trashItems(paths);
+      if (r.done.length) {
+        await record({ kind: "trashed", paths: r.done });
+        const said = `${plural(r.done.length, "item")} moved to the ${binName}`;
+        // On a Mac only Finder can put things back from the Trash.
+        if (mac) toast(said);
+        else void toastUndo(said);
+      }
+      for (const [path, err] of r.failed.slice(0, 3)) toast(`${fileName(path)}: ${err}`, true);
       setSelected(new Set());
     } catch (e) {
       toastError(e);
@@ -498,10 +541,10 @@ export function Browse({
   const pinned = settings.pinned ?? [];
   async function setPinned(path: string, on: boolean) {
     try {
-      const cfg = await api.getConfig();
-      const list = cfg.settings.pinned.filter((p) => p !== path);
-      await api.saveSettings({ ...cfg.settings, pinned: on ? [...list, path] : list });
-      await refreshConfig();
+      await updateSettings((s) => {
+        const list = s.pinned.filter((p) => p !== path);
+        return { pinned: on ? [...list, path] : list };
+      });
     } catch (e) {
       toastError(e);
     }
@@ -521,10 +564,11 @@ export function Browse({
   function itemMenu(e: Entry, x: number, y: number) {
     if (!selected.has(entryId(e))) {
       setSelected(new Set([entryId(e)]));
-      anchor.current = entryId(e);
+      anchor.current = lead.current = entryId(e);
     }
     const many = selected.has(entryId(e)) ? targets : e.type === "kind" ? [] : [e.item];
     const one = e.type === "kind" ? null : e.item;
+    const manyFiles = many.filter((m) => !m.is_dir);
     const list: MenuItem[] = [{ label: "Open", accel: "Enter", run: () => open(e) }];
     if (one) {
       if (!one.is_dir) list.push({ label: "Preview", accel: "Space", run: () => void peek(one) });
@@ -535,7 +579,9 @@ export function Browse({
       }
       list.push(
         "-",
-        { label: many.length > 1 ? `Rename ${many.length} items…` : "Rename", accel: "F2", run: () => (many.length > 1 ? setBatchRename(many.filter((m) => !m.is_dir).map((m) => m.path)) : setRenaming(one.path)) },
+        many.length > 1
+          ? { label: manyFiles.length ? `Rename ${plural(manyFiles.length, "file")}…` : "Rename", accel: "F2", disabled: !manyFiles.length, run: () => renameMany(many) }
+          : { label: "Rename", accel: "F2", run: () => setRenaming(one.path) },
         { label: "Copy", accel: "Mod+C", run: () => copyOrCut("copy", many) },
         { label: "Cut", accel: "Mod+X", run: () => copyOrCut("cut", many) },
         { label: "Copy path", run: () => void copyPath(one.path) },
@@ -544,6 +590,13 @@ export function Browse({
       );
     }
     setMenu({ x, y, items: list });
+  }
+
+  /** One pattern for several files; folders are named one at a time. */
+  function renameMany(list: BrowseItem[]) {
+    const paths = list.filter((m) => !m.is_dir).map((m) => m.path);
+    if (paths.length) setBatchRename(paths);
+    else toast("Rename folders one at a time");
   }
 
   function backgroundMenu(x: number, y: number) {
@@ -590,7 +643,9 @@ export function Browse({
   // they're dropped on, else into this folder.
   const dropRef = useRef<(paths: string[], x: number, y: number) => void>(() => undefined);
   dropRef.current = (paths, x, y) => {
-    const hit = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio);
+    // Windows reports screen pixels; Mac and Linux report points, before zoom.
+    const scale = platform === "windows" ? window.devicePixelRatio : zoom;
+    const hit = document.elementFromPoint(x / scale, y / scale);
     const dest = hit?.closest<HTMLElement>("[data-folder]")?.dataset.folder ?? loc.path;
     void copyInto(paths, dest).then(refresh, toastError);
   };
@@ -620,27 +675,78 @@ export function Browse({
     let active = false;
     const overFolder = (x: number, y: number) => {
       const dest = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-folder]")?.dataset.folder ?? null;
-      return dest && !moving.some((m) => m.path === dest) ? dest : null;
+      return dest && !moving.some((m) => m.path === dest) && !moving.every((m) => parentOf(m.path) === dest) ? dest : null;
     };
     const move = (m: MouseEvent) => {
       if (!active && Math.hypot(m.clientX - sx, m.clientY - sy) < 6) return;
       active = true;
       setDrag({ x: m.clientX, y: m.clientY, count: moving.length, over: overFolder(m.clientX, m.clientY) });
     };
-    const up = (m: MouseEvent) => {
+    const stop = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      window.removeEventListener("keydown", esc, true);
+      window.removeEventListener("blur", stop);
       setDrag(null);
+    };
+    const esc = (k: KeyboardEvent) => {
+      if (k.key !== "Escape" || !active) return;
+      k.preventDefault();
+      k.stopPropagation();
+      stop();
+    };
+    const up = (m: MouseEvent) => {
+      stop();
       if (!active) return;
       const dest = overFolder(m.clientX, m.clientY);
       if (dest) void moveInto(moving.map((t) => ({ path: t.path, dir: t.is_dir })), dest).then(refresh, toastError);
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
+    window.addEventListener("keydown", esc, true);
+    window.addEventListener("blur", stop);
+  }
+
+  /** Select an entry with the keys, bring it into view and focus it.
+   *  `extend` (Shift) selects everything from where the selection began. */
+  function moveTo(e: Entry, extend = false) {
+    const id = entryId(e);
+    const from = extend ? flat.findIndex((x) => entryId(x) === anchor.current) : -1;
+    const to = flat.indexOf(e);
+    if (from >= 0) setSelected(new Set(flat.slice(Math.min(from, to), Math.max(from, to) + 1).map(entryId)));
+    else {
+      anchor.current = id;
+      setSelected(new Set([id]));
+    }
+    lead.current = id;
+    const el = tiles().find((t) => t.dataset.id === id);
+    el?.scrollIntoView({ block: "nearest" });
+    el?.focus({ preventScroll: true });
+  }
+
+  const tiles = () => [...(root.current?.querySelectorAll<HTMLElement>("[data-id]") ?? [])];
+
+  /** The entry above or below: the nearest one in the next row of tiles. */
+  function verticalNeighbour(at: number, dir: 1 | -1): Entry | undefined {
+    const boxes = tiles();
+    if (!boxes[at]) return undefined;
+    const box = (i: number) => boxes[i].getBoundingClientRect();
+    const here = box(at);
+    let best = -1;
+    for (let i = at + dir; i >= 0 && i < boxes.length; i += dir) {
+      const b = box(i);
+      if (Math.abs(b.top - here.top) < 2) continue;
+      if (best >= 0 && Math.abs(b.top - box(best).top) >= 2) break; // only the next row
+      if (best < 0 || Math.abs(b.left - here.left) < Math.abs(box(best).left - here.left)) best = i;
+    }
+    return flat[best];
   }
 
   function onKey(e: React.KeyboardEvent) {
-    if ((e.target as HTMLElement).tagName === "INPUT") return;
+    const at = e.target as HTMLElement;
+    // A sheet or menu on top, or a control that uses keys itself.
+    if (confirmTrash || cleaning || batchRename || peeking || menu || /^(INPUT|SELECT|TEXTAREA)$/.test(at.tagName)) return;
+    if ((e.key === "Enter" || e.key === " ") && at.closest("button")) return;
     const mod = mac ? e.metaKey : e.ctrlKey;
     const key = e.key.toLowerCase();
     const handled = () => (e.preventDefault(), e.stopPropagation());
@@ -650,9 +756,9 @@ export function Browse({
     if (mod && !mac && key === "v") return void (handled(), paste());
     if (mod && !e.shiftKey && key === "z") return void (handled(), undoLast());
     if (mod && key === "a") return void (handled(), setSelected(new Set(flat.map(entryId))));
-    if (e.key === "F5") return void (handled(), refresh());
+    if (e.key === "F5" || (mac && mod && key === "r")) return void (handled(), refresh());
     if (e.key === "F2" && targets.length === 1) return void (handled(), setRenaming(targets[0].path));
-    if (e.key === "F2" && targets.length > 1) return void (handled(), setBatchRename(targets.filter((t) => !t.is_dir).map((t) => t.path)));
+    if (e.key === "F2" && targets.length > 1) return void (handled(), renameMany(targets));
     if (e.key === " " && targets.length === 1 && !targets[0].is_dir) return void (handled(), peek(targets[0]));
     if ((e.key === "Delete" || (mac && mod && e.key === "Backspace")) && targets.length) {
       return void (handled(), askTrash(targets.map((t) => t.path)));
@@ -661,16 +767,36 @@ export function Browse({
     if (e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft") || (mac && e.metaKey && e.key === "[")) return void (handled(), back());
     if ((e.altKey && e.key === "ArrowRight") || (mac && e.metaKey && e.key === "]")) return void (handled(), forward());
     if ((e.altKey || (mac && e.metaKey)) && e.key === "ArrowUp") return void (handled(), goUp());
-    const current = flat.findIndex((x) => selected.has(entryId(x)));
+    // Where the keys are: the last item moved to, a focused tile, or the selection.
+    const focused = at.closest<HTMLElement>("[data-id]")?.dataset.id ?? null;
+    const where = lead.current && selected.has(lead.current) ? lead.current : selected.size ? null : focused;
+    const current = flat.findIndex((x) => (where ? entryId(x) === where : selected.has(entryId(x))));
     if (e.key === "Enter" && current >= 0) return void (handled(), open(flat[current]));
-    if (["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key) && flat.length) {
+    if (!flat.length) return;
+    if (e.key === "Home" || e.key === "End") return void (handled(), moveTo(flat[e.key === "Home" ? 0 : flat.length - 1], e.shiftKey));
+    if (["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key)) {
       handled();
-      const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
-      const next = flat[Math.max(0, Math.min(flat.length - 1, current < 0 ? 0 : current + step))];
-      anchor.current = entryId(next);
-      setSelected(new Set([entryId(next)]));
+      const dir = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+      const next = current < 0 ? flat[0] : e.key === "ArrowUp" || e.key === "ArrowDown" ? verticalNeighbour(current, dir) : flat[current + dir];
+      if (next) moveTo(next, e.shiftKey);
+      return;
+    }
+    // Typing a name jumps to it, like Finder and Explorer.
+    if (e.key.length === 1 && !mod && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const now = Date.now();
+      const text = (now - typed.current.at < 900 ? typed.current.text : "") + key;
+      if (!text.trim()) return;
+      typed.current = { text, at: now };
+      const hit = flat.find((x) => (x.type === "kind" ? kindOf(x.key).label : x.item.name).toLowerCase().startsWith(text));
+      if (hit) handled(), moveTo(hit);
     }
   }
+
+  // The keys go back to the files once a menu closes.
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    root.current?.focus();
+  }, []);
 
   function goUp() {
     if (loc.kind) return go({ path: loc.path, kind: null });
@@ -682,32 +808,55 @@ export function Browse({
   // The status line counts what is on screen: one kind, or the whole folder.
   const shown = loc.kind ? kindFiles.length : visible.length;
   const fileBytes = kindFiles.reduce((n, f) => n + f.size_bytes, 0);
+  // One object for all tiles, always calling the newest functions, so a tile
+  // only draws again when something about it changed (folders with thousands).
+  const latest = useRef<TileActions>(null!);
+  latest.current = {
+    select,
+    startDrag,
+    open,
+    menu: (e, ev) => (ev.preventDefault(), ev.stopPropagation(), itemMenu(e, ev.clientX, ev.clientY)),
+    rename: (e, name) => e.type !== "kind" && void commitRename(e.item, name),
+    cancelRename: () => (setRenaming(null), root.current?.focus()),
+  };
+  const [act] = useState<TileActions>(() => ({
+    select: (e, ev) => latest.current.select(e, ev),
+    startDrag: (e, ev) => latest.current.startDrag(e, ev),
+    open: (e) => latest.current.open(e),
+    menu: (e, ev) => latest.current.menu(e, ev),
+    rename: (e, name) => latest.current.rename(e, name),
+    cancelRename: () => latest.current.cancelRename(),
+  }));
   const itemProps = (e: Entry) => ({
     entry: e,
-    size: e.type === "folder" ? sizes[e.item.path] : undefined,
+    size: e.type === "kind" ? undefined : sizes[e.item.path],
     icon: e.type === "file" ? icons[e.item.path] : undefined,
     thumb: e.type === "file" ? thumbs[e.item.path] : undefined,
     selected: selected.has(entryId(e)),
     cut: e.type !== "kind" && clip?.mode === "cut" && clip.items.some((i) => i.path === e.item.path),
     renaming: e.type !== "kind" && renaming === e.item.path,
-    onSelect: (ev: React.MouseEvent) => select(e, ev),
-    onMouseDown: (ev: React.MouseEvent) => startDrag(e, ev),
     dropTarget: e.type === "folder" && drag?.over === e.item.path,
-    onOpen: () => open(e),
-    onMenu: (ev: React.MouseEvent) => (ev.preventDefault(), ev.stopPropagation(), itemMenu(e, ev.clientX, ev.clientY)),
-    onRename: (name: string) => e.type !== "kind" && void commitRename(e.item, name),
-    onCancelRename: () => (setRenaming(null), root.current?.focus()),
+    act,
+    // Tab stops once in the list; the arrows move inside it.
+    tab: (lead.current && selected.has(lead.current) ? lead.current : flat.length ? entryId(flat[0]) : null) === entryId(e),
   });
 
   return (
-    <div className="browser" tabIndex={-1} onKeyDown={onKey} ref={root}>
+    <div
+      className="browser"
+      tabIndex={-1}
+      onKeyDown={onKey}
+      // The side buttons of a mouse: back and forward.
+      onMouseUp={(e) => (e.button === 3 ? back() : e.button === 4 && forward())}
+      ref={root}
+    >
       <div className="bz-toolbar">
         <div className="bz-nav">
-          <button className="bz-icon" onClick={back} disabled={!canBack} title="Back (Alt+←)" aria-label="Back"><BackIcon size={17} /></button>
-          <button className="bz-icon" onClick={forward} disabled={!canForward} title="Forward (Alt+→)" aria-label="Forward"><ForwardIcon size={17} /></button>
-          <button className="bz-icon" onClick={goUp} disabled={!loc.kind && !parentOf(loc.path)} title="Up (Alt+↑)" aria-label="Up one level"><UpIcon size={16} /></button>
-          <button className="bz-icon" onClick={refresh} title="Refresh (F5)" aria-label="Refresh"><RefreshIcon size={16} /></button>
-          <button className="bz-icon" onClick={() => void newFolder()} title="New folder" aria-label="New folder"><NewFolderIcon size={17} /></button>
+          <button className="bz-icon" onClick={back} disabled={!canBack} title={mac ? "Back (⌘[)" : "Back (Alt+←)"} aria-label="Back"><BackIcon size={17} /></button>
+          <button className="bz-icon" onClick={forward} disabled={!canForward} title={mac ? "Forward (⌘])" : "Forward (Alt+→)"} aria-label="Forward"><ForwardIcon size={17} /></button>
+          <button className="bz-icon" onClick={goUp} disabled={!loc.kind && !parentOf(loc.path)} title={mac ? "Up (⌘↑)" : "Up (Alt+↑)"} aria-label="Up one level"><UpIcon size={16} /></button>
+          <button className="bz-icon" onClick={refresh} title={mac ? "Refresh (⌘R)" : "Refresh (F5)"} aria-label="Refresh"><RefreshIcon size={16} /></button>
+          <button className="bz-icon" onClick={() => void newFolder()} title={mac ? "New folder (⇧⌘N)" : "New folder (Ctrl+Shift+N)"} aria-label="New folder"><NewFolderIcon size={17} /></button>
           <button className="bz-icon" onClick={() => setCleaning(true)} title="Clean up this folder" aria-label="Clean up this folder"><BroomIcon size={16} /></button>
         </div>
         <nav className="bz-crumbs" aria-label="Folder path" title={loc.path}>
@@ -715,7 +864,8 @@ export function Browse({
             <span key={c.path} className="bz-crumb">
               {i > 0 && <span className="bz-sep">›</span>}
               <button
-                className={i === trail.length - 1 && !loc.kind ? "current" : ""}
+                className={`${i === trail.length - 1 && !loc.kind ? "current" : ""}${drag?.over === c.path ? " drop" : ""}`}
+                data-folder={c.path}
                 onClick={() => go({ path: c.path, kind: null })}
               >
                 {c.label}
@@ -766,10 +916,11 @@ export function Browse({
 
       <div
         className="bz-body"
-        onClick={(e) => e.target === e.currentTarget && setSelected(new Set())}
+        onClick={(e) => (e.target as HTMLElement).matches(".bz-body, .bz-section, .bz-grid, .bz-list") && setSelected(new Set())}
         onContextMenu={(e) => (e.preventDefault(), backgroundMenu(e.clientX, e.clientY))}
       >
         {error && <p className="error-text bz-msg">{error}</p>}
+        {!items && <p className="muted bz-msg bz-loading">Loading…</p>}
         {!error && items && flat.length === 0 && (
           <p className="muted bz-msg">{needle ? (deep ? "Nothing here or in sub-folders matches." : "Searching…") : "This folder is empty."}</p>
         )}
@@ -780,6 +931,30 @@ export function Browse({
             <button className="link" onClick={sortIntoFolders}>Sort into folders…</button>
           </div>
         )}
+        {view === "list" && flat.length > 0 && (
+          <div className="bz-head" role="group" aria-label="Sort by">
+            <span />
+            {SORTS.map((k) => (
+              <button
+                key={k}
+                className={`bz-head-${k}${sort === k ? " active" : ""}`}
+                aria-pressed={sort === k}
+                title={`Sort by ${k}`}
+                onClick={() => {
+                  // Newest and biggest first is what you want from a first click.
+                  const down = sort === k ? !sortDown : k === "date" || k === "size";
+                  setSort(k);
+                  setSortDown(down);
+                  savePref("dz.sort", k);
+                  savePref("dz.sortdir", down ? "down" : "up");
+                }}
+              >
+                {k === "name" ? "Name" : k === "kind" ? "Kind" : k === "date" ? "Modified" : "Size"}
+                {sort === k && <span aria-hidden="true">{sortDown ? " ↓" : " ↑"}</span>}
+              </button>
+            ))}
+          </div>
+        )}
         {sections.map((s) => (
           <section key={s.title || "all"} className="bz-section">
             {s.title && (
@@ -788,11 +963,11 @@ export function Browse({
               </h2>
             )}
             {view === "grid" ? (
-              <div className="bz-grid">
+              <div className="bz-grid" role="listbox" aria-multiselectable="true" aria-label={s.title || "Files"}>
                 {s.entries.map((e) => <Tile key={entryId(e)} {...itemProps(e)} />)}
               </div>
             ) : (
-              <div className="bz-list" role="list">
+              <div className="bz-list" role="listbox" aria-multiselectable="true" aria-label={s.title || "Files"}>
                 {s.entries.map((e) => <Row key={entryId(e)} {...itemProps(e)} />)}
               </div>
             )}
@@ -802,15 +977,15 @@ export function Browse({
 
       <footer className="bz-status">
         <span>
-          {targets.length > 1
-            ? `${targets.length} of ${shown} selected`
+          {targets.length > 0
+            ? `${targets.length} of ${shown} selected${targets.some((t) => t.is_dir) ? "" : ` · ${humanSize(targets.reduce((n, t) => n + t.size_bytes, 0))}`}`
             : `${plural(shown, "item")}${kindFiles.length > 0 ? ` · ${humanSize(fileBytes)} in files` : ""}`}
           {space && ` · ${humanSize(space[1])} free`}
         </span>
         <button className="link" onClick={() => api.openFolder(loc.path).catch(toastError)}>{revealLabel}</button>
       </footer>
 
-      {menu && <ContextMenu {...menu} onClose={() => setMenu(null)} />}
+      {menu && <ContextMenu {...menu} onClose={closeMenu} />}
       {dropping && <div className="bz-dropzone">Drop to copy here</div>}
       {drag && (
         <div className="bz-drag-ghost" style={{ left: drag.x + 12, top: drag.y + 12 }}>
@@ -819,9 +994,9 @@ export function Browse({
       )}
       {peeking && (
         <PreviewSheet
-          files={kindFiles}
+          files={flat.flatMap((e) => (e.type === "file" ? [e.item] : []))}
           path={peeking}
-          onPath={(p) => (setPeeking(p), setSelected(new Set([p])))}
+          onPath={(p) => (setPeeking(p), (anchor.current = lead.current = p), setSelected(new Set([p])))}
           onClose={() => (setPeeking(null), root.current?.focus())}
           onOpen={(p) => api.launch(p).catch(toastError)}
         />
@@ -830,7 +1005,7 @@ export function Browse({
         <RenameSheet
           paths={batchRename}
           onClose={() => (setBatchRename(null), root.current?.focus())}
-          onDone={() => (setBatchRename(null), refresh())}
+          onDone={() => (setBatchRename(null), refresh(), root.current?.focus())}
         />
       )}
       {cleaning && (
@@ -842,21 +1017,29 @@ export function Browse({
         />
       )}
       {confirmTrash && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Move to ${binName}`} onMouseDown={(e) => e.target === e.currentTarget && setConfirmTrash(null)}>
-          <div className="modal confirm-card">
-            <h2>
-              Move {confirmTrash.length === 1 ? `"${fileName(confirmTrash[0])}"` : plural(confirmTrash.length, "item")} to the {binName}?
-            </h2>
-            <p className="muted">You can put {confirmTrash.length === 1 ? "it" : "them"} back from the {binName}. Turn this question off in Settings › Editing.</p>
-            <div className="modal-actions">
-              <button onClick={() => setConfirmTrash(null)}>Cancel</button>
-              <button className="primary" autoFocus onClick={() => void doTrash(confirmTrash)}>
-                Move to {binName}
-              </button>
-            </div>
-          </div>
-        </div>
+        <ConfirmTrash paths={confirmTrash} binName={binName} onCancel={() => (setConfirmTrash(null), root.current?.focus())} onYes={() => void doTrash(confirmTrash)} />
       )}
+    </div>
+  );
+}
+
+function ConfirmTrash({ paths, binName, onCancel, onYes }: { paths: string[]; binName: string; onCancel: () => void; onYes: () => void }) {
+  const sheet = useSheet(onCancel);
+  const one = paths.length === 1;
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Move to ${binName}`} onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <div className="modal confirm-card" ref={sheet}>
+        <h2>
+          Move {one ? `"${fileName(paths[0])}"` : plural(paths.length, "item")} to the {binName}?
+        </h2>
+        <p className="muted">You can put {one ? "it" : "them"} back from the {binName}. Turn this question off in Settings › Editing.</p>
+        <div className="modal-actions">
+          <button onClick={onCancel}>Cancel</button>
+          <button className="primary" autoFocus onClick={onYes}>
+            Move to {binName}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -899,7 +1082,8 @@ function describe(e: Entry, size: number | undefined): { name: string; count: st
       title: `${n} ${k.label.toLowerCase()} in this folder`,
     };
   }
-  return { name: e.item.name, count: "", bytes: humanSize(e.item.size_bytes), title: `${e.item.name}\n${dateTime(e.item.modified)}` };
+  const bytes = e.item.is_package ? size : e.item.size_bytes;
+  return { name: e.item.name, count: "", bytes: bytes == null ? "" : humanSize(bytes), title: `${e.item.name}\n${dateTime(e.item.modified)}` };
 }
 
 interface ItemProps {
@@ -910,27 +1094,39 @@ interface ItemProps {
   selected: boolean;
   cut: boolean;
   renaming: boolean;
-  onSelect: (e: React.MouseEvent) => void;
-  onOpen: () => void;
-  onMenu: (e: React.MouseEvent) => void;
-  onMouseDown: (e: React.MouseEvent) => void;
   dropTarget: boolean;
-  onRename: (name: string) => void;
-  onCancelRename: () => void;
+  tab: boolean;
+  act: TileActions;
+}
+
+interface TileActions {
+  select: (e: Entry, ev: React.MouseEvent) => void;
+  startDrag: (e: Entry, ev: React.MouseEvent) => void;
+  open: (e: Entry) => void;
+  menu: (e: Entry, ev: React.MouseEvent) => void;
+  rename: (e: Entry, name: string) => void;
+  cancelRename: () => void;
+}
+
+/** Entries are rebuilt on every draw; the file inside is what counts. */
+function sameItem(a: ItemProps, b: ItemProps): boolean {
+  return (Object.keys(b) as (keyof ItemProps)[]).every((k) =>
+    k === "entry" && a.entry.type !== "kind" && b.entry.type !== "kind" ? a.entry.item === b.entry.item : a[k] === b[k],
+  );
 }
 
 /** The name field shown while renaming: the name without its extension is
  *  pre-selected, like Explorer and Finder. Enter saves, Esc cancels. */
-function RenameField({ initial, onRename, onCancel }: { initial: string; onRename: (n: string) => void; onCancel: () => void }) {
+function RenameField({ initial, folder, onRename, onCancel }: { initial: string; folder: boolean; onRename: (n: string) => void; onCancel: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   const done = useRef(false);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.focus();
-    const dot = initial.lastIndexOf(".");
+    const dot = folder ? -1 : initial.lastIndexOf("."); // "v1.2" is a whole name
     el.setSelectionRange(0, dot > 0 ? dot : initial.length);
-  }, [initial]);
+  }, [initial, folder]);
   const finish = (save: boolean) => {
     if (done.current) return;
     done.current = true;
@@ -956,19 +1152,21 @@ function RenameField({ initial, onRename, onCancel }: { initial: string; onRenam
   );
 }
 
-function Tile({ entry, size, icon, thumb, selected, cut, renaming, onSelect, onOpen, onMenu, onMouseDown, dropTarget, onRename, onCancelRename }: ItemProps) {
+const Tile = memo(function Tile({ entry, size, icon, thumb, selected, cut, renaming, dropTarget, tab, act }: ItemProps) {
   const d = describe(entry, size);
   return (
     <div
-      role="button"
-      tabIndex={0}
+      role="option"
+      aria-selected={selected}
+      data-id={entryId(entry)}
+      tabIndex={tab ? 0 : -1}
       className={`bz-tile ${entry.type}${selected ? " selected" : ""}${cut ? " cut" : ""}${dropTarget ? " drop" : ""}`}
       data-folder={entry.type === "folder" ? entry.item.path : undefined}
-      onMouseDown={onMouseDown}
+      onMouseDown={(ev) => act.startDrag(entry, ev)}
       title={renaming ? undefined : d.title}
-      onClick={onSelect}
-      onDoubleClick={onOpen}
-      onContextMenu={onMenu}
+      onClick={(ev) => act.select(entry, ev)}
+      onDoubleClick={() => act.open(entry)}
+      onContextMenu={(ev) => act.menu(entry, ev)}
     >
       {entry.type === "file" ? (
         <FileGlyph item={entry.item} icon={icon} thumb={thumb} />
@@ -976,29 +1174,31 @@ function Tile({ entry, size, icon, thumb, selected, cut, renaming, onSelect, onO
         <FolderArt kind={entry.type === "kind" ? entry.key : null} count={d.count} bytes={d.bytes} />
       )}
       {renaming ? (
-        <RenameField initial={d.name} onRename={onRename} onCancel={onCancelRename} />
+        <RenameField initial={d.name} folder={entry.type === "folder"} onRename={(name) => act.rename(entry, name)} onCancel={act.cancelRename} />
       ) : (
         <span className="bz-name">{d.name}</span>
       )}
       {entry.type === "file" && !renaming && <span className="bz-meta">{d.bytes}</span>}
     </div>
   );
-}
+}, sameItem);
 
-function Row({ entry, size, icon, thumb, selected, cut, renaming, onSelect, onOpen, onMenu, onMouseDown, dropTarget, onRename, onCancelRename }: ItemProps) {
+const Row = memo(function Row({ entry, size, icon, thumb, selected, cut, renaming, dropTarget, tab, act }: ItemProps) {
   const d = describe(entry, size);
   const kind = entry.type === "kind" ? kindOf(entry.key) : null;
   return (
     <div
-      role="listitem"
-      tabIndex={0}
+      role="option"
+      aria-selected={selected}
+      data-id={entryId(entry)}
+      tabIndex={tab ? 0 : -1}
       className={`bz-row${selected ? " selected" : ""}${cut ? " cut" : ""}${dropTarget ? " drop" : ""}`}
       data-folder={entry.type === "folder" ? entry.item.path : undefined}
-      onMouseDown={onMouseDown}
+      onMouseDown={(ev) => act.startDrag(entry, ev)}
       title={renaming ? undefined : d.title}
-      onClick={onSelect}
-      onDoubleClick={onOpen}
-      onContextMenu={onMenu}
+      onClick={(ev) => act.select(entry, ev)}
+      onDoubleClick={() => act.open(entry)}
+      onContextMenu={(ev) => act.menu(entry, ev)}
     >
       <span className="bz-row-icon">
         {entry.type === "file" ? (
@@ -1008,7 +1208,7 @@ function Row({ entry, size, icon, thumb, selected, cut, renaming, onSelect, onOp
         )}
       </span>
       {renaming ? (
-        <RenameField initial={d.name} onRename={onRename} onCancel={onCancelRename} />
+        <RenameField initial={d.name} folder={entry.type === "folder"} onRename={(name) => act.rename(entry, name)} onCancel={act.cancelRename} />
       ) : (
         <span className="bz-row-name">{d.name}</span>
       )}
@@ -1017,7 +1217,7 @@ function Row({ entry, size, icon, thumb, selected, cut, renaming, onSelect, onOp
       <span className="bz-row-size">{entry.type === "folder" ? d.bytes || "—" : d.bytes}</span>
     </div>
   );
-}
+}, sameItem);
 
 function FileGlyph({ item, icon, thumb, small }: { item: BrowseItem; icon?: string; thumb?: string; small?: boolean }) {
   const k = kindOf(kindKey(item));

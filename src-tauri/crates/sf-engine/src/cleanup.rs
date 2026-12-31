@@ -4,7 +4,7 @@
 
 use crate::classify::{classify, extension_of};
 use crate::duplicates::sha256_file;
-use crate::fsutil::is_hidden_or_system;
+use crate::fsutil::{is_hidden_or_system, is_package};
 use crate::types::Category;
 use std::collections::HashMap;
 use std::fs;
@@ -75,7 +75,10 @@ fn collect(dir: &Path, sub_folders: bool) -> io::Result<Vec<Entry>> {
         .max_depth(if sub_folders { usize::MAX } else { 1 })
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_hidden_or_system(e.path()));
+        // Never suggest parts of an app or a photo library.
+        .filter_entry(|e| {
+            !is_hidden_or_system(e.path()) && !(e.file_type().is_dir() && is_package(e.path()))
+        });
     let mut files = Vec::new();
     for entry in walk.flatten().take(MAX_FILES) {
         if !entry.file_type().is_file() {
@@ -254,6 +257,9 @@ mod tests {
         let d = tmp.path();
         fs::create_dir_all(d.join("sub")).unwrap();
         fs::create_dir_all(d.join(".hidden")).unwrap();
+        fs::create_dir_all(d.join("Old.photoslibrary")).unwrap();
+        fs::write(d.join("Old.photoslibrary/old.txt"), b"part of it").unwrap();
+        age(&d.join("Old.photoslibrary/old.txt"), 400);
         fs::write(d.join("sub/old.txt"), b"old").unwrap();
         age(&d.join("sub/old.txt"), 400);
         fs::write(d.join(".hidden/old.txt"), b"hidden").unwrap();

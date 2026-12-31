@@ -8,7 +8,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { accelText, isCmd, isMac, isSub, matches, allCommands, runCmd, setNativeMenu, type Entry, type MenuDef } from "./menu";
 import { MenuChevron, MenuGlyph } from "./menuIcons";
 
-export function MenuBar({ appName, menus, onError, compact = false }: { appName: string; menus: MenuDef[]; onError: (e: unknown) => void; compact?: boolean }) {
+export function MenuBar({ appName, menus, onError, quit, compact = false }: { appName: string; menus: MenuDef[]; onError: (e: unknown) => void; quit?: () => Promise<void>; compact?: boolean }) {
   const [open, setOpen] = useState<number | null>(null);
   const [hot, setHot] = useState(-1);
   const bar = useRef<HTMLDivElement>(null);
@@ -18,8 +18,8 @@ export function MenuBar({ appName, menus, onError, compact = false }: { appName:
 
   // macOS: the system menu bar. Rebuilt when the menus change (labels, checks).
   useEffect(() => {
-    if (isMac) void setNativeMenu(appName, menus, onError).catch(onError);
-  }, [appName, menus, onError]);
+    if (isMac) void setNativeMenu(appName, menus, onError, quit).catch(onError);
+  }, [appName, menus, onError, quit]);
 
   // Keyboard shortcuts (on a Mac the system menu handles them itself).
   useEffect(() => {

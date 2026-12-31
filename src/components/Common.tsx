@@ -1,6 +1,36 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useRef } from "react";
 import { api } from "../lib/api";
-import { toastError, useToasts } from "../lib/store";
+import { dismissToast, toastError, useToasts } from "../lib/store";
+
+/** Keyboard behaviour every sheet shares: Esc closes it, Tab stays inside,
+ *  and something in it has the focus from the start. Put the ref on it. */
+export function useSheet(onClose: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const inside = () =>
+      [...(ref.current?.querySelectorAll<HTMLElement>("button, input, select, textarea") ?? [])].filter((el) => !el.matches(":disabled"));
+    if (!ref.current?.contains(document.activeElement)) inside()[0]?.focus();
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close.current();
+      } else if (e.key === "Tab") {
+        const all = inside();
+        const at = all.indexOf(document.activeElement as HTMLElement);
+        const leaving = e.shiftKey ? at <= 0 : at < 0 || at === all.length - 1;
+        if (!all.length || !leaving) return;
+        e.preventDefault();
+        all[e.shiftKey ? all.length - 1 : 0].focus();
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  return ref;
+}
 
 /** Native folder picker; resolves to null when cancelled. */
 export async function pickFolder(title: string): Promise<string | null> {
@@ -51,7 +81,23 @@ export function Toasts() {
   return (
     <div className="toasts" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} className={t.error ? "toast error" : "toast"}>{t.text}</div>
+        <div key={t.id} className={t.error ? "toast error" : "toast"}>
+          <span>{t.text}</span>
+          {t.action && (
+            <button
+              className="toast-action"
+              onClick={() => {
+                dismissToast(t.id);
+                t.action?.run();
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
+          <button className="toast-close" aria-label="Dismiss" onClick={() => dismissToast(t.id)}>
+            ×
+          </button>
+        </div>
       ))}
     </div>
   );

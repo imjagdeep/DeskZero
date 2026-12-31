@@ -203,6 +203,8 @@ export interface BrowseItem {
   name: string;
   path: string;
   is_dir: boolean;
+  /** Mac apps and libraries: one file to the user, a folder on disk. */
+  is_package?: boolean;
   size_bytes: number;
   modified: string | null;
   category: Category | null;

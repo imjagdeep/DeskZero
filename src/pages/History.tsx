@@ -8,17 +8,27 @@ import { toast, toastError, useConfig } from "../lib/store";
 import type { HistoryEntry } from "../lib/types";
 import { describe } from "../lib/undo";
 
+/** How many entries show at first, and with each "Show more". */
+const STEP = 100;
+
 /** Everything DeskZero did, organizer batches and file-browser actions,
  *  newest first. Any of it can be undone (Ctrl/Cmd+Z undoes the newest). */
 export function History() {
   const cfg = useConfig();
   const root = cfg?.settings.organize_root ?? null;
-  const [entries, setEntries] = useState<HistoryEntry[]>([]);
+  const [entries, setEntries] = useState<HistoryEntry[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [os, setOs] = useState("");
+  const [limit, setLimit] = useState(STEP);
 
   const load = useCallback(() => {
-    api.getHistory().then(setEntries).catch(toastError);
+    api
+      .getHistory()
+      .then(setEntries)
+      .catch((e) => {
+        setEntries((old) => old ?? []);
+        toastError(e);
+      });
   }, []);
   useEffect(() => {
     load();
@@ -40,7 +50,8 @@ export function History() {
     }
   }
 
-  const shown = entries.filter((e) => e.kind !== "undo");
+  const all = entries?.filter((e) => e.kind !== "undo") ?? [];
+  const shown = all.slice(0, limit);
   let lastDay = "";
   return (
     <div className="page">
@@ -49,7 +60,8 @@ export function History() {
         Everything DeskZero did: organized files, and renames, moves, copies, new folders and deletes in the file browser.
         {` ${os === "macos" ? "⌘Z" : "Ctrl+Z"} undoes the newest.`}
       </p>
-      {shown.length === 0 && (
+      {!entries && <p className="muted">Loading…</p>}
+      {entries && all.length === 0 && (
         <EmptyState icon={<HistoryIcon size={30} />} title="Nothing here yet">
           Every change DeskZero makes shows up here, and any of them can be undone.
         </EmptyState>
@@ -102,6 +114,9 @@ export function History() {
           </div>
         );
       })}
+      {all.length > limit && (
+        <button onClick={() => setLimit(limit + STEP)}>Show more ({all.length - limit} older)</button>
+      )}
     </div>
   );
 }

@@ -26,7 +26,8 @@ pub struct Config {
 impl Config {
     /// Load from `data_dir`, filling defaults for missing or unreadable files.
     /// A corrupt settings file is never fatal: defaults keep the app running
-    /// and the bad file is left in place for the user to inspect.
+    /// and the bad file is kept as `settings.corrupt.json`, because the next
+    /// save writes a new one over it.
     pub fn load(data_dir: impl AsRef<Path>) -> Config {
         let data_dir = data_dir.as_ref().to_path_buf();
         let settings = read_json(&data_dir.join(SETTINGS_FILE)).unwrap_or_default();
@@ -72,10 +73,14 @@ struct RulesFile {
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Option<T> {
     match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
+        // Notepad puts a byte-order mark in front of a file edited by hand.
+        Ok(text) => match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
             Ok(v) => Some(v),
             Err(e) => {
                 tracing::warn!("ignoring corrupt {}: {e}", path.display());
+                if let Err(e) = fs::copy(path, path.with_extension("corrupt.json")) {
+                    tracing::warn!("could not keep a copy of it: {e}");
+                }
                 None
             }
         },
@@ -123,6 +128,18 @@ mod tests {
         fs::write(dir.path().join(SETTINGS_FILE), "{ not json !!!").unwrap();
         let cfg = Config::load(dir.path());
         assert_eq!(cfg.settings, Settings::default());
+        // Saving starts afresh; what was there is still to be found.
+        cfg.save_settings().unwrap();
+        let kept = fs::read_to_string(dir.path().join("settings.corrupt.json")).unwrap();
+        assert_eq!(kept, "{ not json !!!");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(RULES_FILE), "\u{feff}{\"rules\": []}").unwrap();
+        assert!(Config::load(dir.path()).rules.is_empty());
+        assert!(!dir.path().join("rules.corrupt.json").exists());
     }
 
     #[test]

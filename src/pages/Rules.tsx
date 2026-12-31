@@ -1,9 +1,9 @@
 import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useState } from "react";
-import { PageHeader, pickFolder } from "../components/Common";
+import { PageHeader, pickFolder, useSheet } from "../components/Common";
 import { api } from "../lib/api";
-import { categoryLabel, conditionText, destinationText } from "../lib/format";
-import { refreshConfig, toast, toastError, useConfig } from "../lib/store";
+import { categoryLabel, conditionText, destinationText, localDay } from "../lib/format";
+import { refreshConfig, toast, toastError, updateRules, updateSettings, useConfig } from "../lib/store";
 import { CATEGORIES, type Category, type Condition, type ConditionField, type Op, type Rule, type RuleKind } from "../lib/types";
 
 const TIERS: { kind: RuleKind; title: string; help: string }[] = [
@@ -37,7 +37,7 @@ const FIELD_TEXT: Record<ConditionField, string> = {
 function defaultValue(field: ConditionField, op: Op): Condition["value"] {
   if (field === "size_mb") return 100;
   if (field === "type") return "document";
-  if (field === "created" || field === "modified") return new Date().toISOString().slice(0, 10);
+  if (field === "created" || field === "modified") return localDay();
   return op === "in" ? [] : "";
 }
 
@@ -100,10 +100,9 @@ export function Rules() {
   if (!cfg) return null;
   const rules = cfg.rules;
 
-  async function save(next: Rule[]) {
+  async function save(change: (rules: Rule[]) => Rule[]) {
     try {
-      await api.saveRules(next);
-      await refreshConfig();
+      await updateRules(change);
       return true;
     } catch (e) {
       toastError(e);
@@ -119,11 +118,22 @@ export function Rules() {
     const pos = same.indexOf(rule);
     const other = same[pos + dir];
     if (!other) return;
-    const next = [...rules];
-    const a = next.indexOf(rule);
-    const b = next.indexOf(other);
-    [next[a], next[b]] = [next[b], next[a]];
-    void save(next);
+    void save((now) => {
+      const next = [...now];
+      const a = next.findIndex((r) => r.id === rule.id);
+      const b = next.findIndex((r) => r.id === other.id);
+      if (a >= 0 && b >= 0) [next[a], next[b]] = [next[b], next[a]];
+      return next;
+    });
+  }
+
+  async function remove(rule: Rule) {
+    const at = rules.findIndex((r) => r.id === rule.id);
+    if (!(await save((now) => now.filter((r) => r.id !== rule.id)))) return;
+    toast(`Rule "${rule.name}" deleted`, false, {
+      label: "Undo",
+      run: () => void save((now) => (now.some((r) => r.id === rule.id) ? now : [...now.slice(0, at), rule, ...now.slice(at)])),
+    });
   }
 
   return (
@@ -133,7 +143,8 @@ export function Rules() {
         <button onClick={exportFile} disabled={rules.length === 0}>Export…</button>
         <button className="primary" onClick={() => setEditing(newRule("custom"))}>Add rule</button>
       </PageHeader>
-      <p className="muted">Rules are checked in this order; the first match wins. Files no rule matches go to their file-type folder.</p>
+      <p className="muted">Rules are checked in this order; the first match wins. Files no rule matches
+        {cfg.settings.watch_type_fallback ? " go to their file-type folder." : " go to their file-type folder when you drop them in, and stay where they are in watch folders."}</p>
       {TIERS.map((t) => {
         const list = rules.filter((r) => r.kind === t.kind);
         return (
@@ -152,7 +163,11 @@ export function Rules() {
                   type="checkbox"
                   title={r.enabled ? "Enabled" : "Disabled"}
                   checked={r.enabled}
-                  onChange={(e) => void save(rules.map((x) => (x.id === r.id ? { ...x, enabled: e.target.checked } : x)))}
+                  aria-label={`Use rule ${r.name}`}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    void save((now) => now.map((x) => (x.id === r.id ? { ...x, enabled } : x)));
+                  }}
                 />
                 <div className="rule-text">
                   <strong>{r.name}</strong>
@@ -163,7 +178,7 @@ export function Rules() {
                 <button className="icon" disabled={i === 0} onClick={() => move(r, -1)} title="Move up">↑</button>
                 <button className="icon" disabled={i === list.length - 1} onClick={() => move(r, 1)} title="Move down">↓</button>
                 <button className="link" onClick={() => setEditing(r)}>Edit</button>
-                <button className="link danger" onClick={() => void save(rules.filter((x) => x.id !== r.id))}>Delete</button>
+                <button className="link danger" onClick={() => void remove(r)}>Delete</button>
               </div>
             ))}
           </section>
@@ -181,8 +196,7 @@ export function Rules() {
           rule={editing}
           onCancel={() => setEditing(null)}
           onSave={async (r) => {
-            const exists = rules.some((x) => x.id === r.id);
-            const ok = await save(exists ? rules.map((x) => (x.id === r.id ? r : x)) : [...rules, r]);
+            const ok = await save((now) => (now.some((x) => x.id === r.id) ? now.map((x) => (x.id === r.id ? r : x)) : [...now, r]));
             if (ok) {
               setEditing(null);
               toast(`Rule "${r.name}" saved`);
@@ -197,6 +211,7 @@ export function Rules() {
 function RuleEditor({ rule, onSave, onCancel }: { rule: Rule; onSave: (r: Rule) => void; onCancel: () => void }) {
   const [r, setR] = useState<Rule>(rule);
   const [error, setError] = useState("");
+  const sheet = useSheet(onCancel);
 
   function setCond(i: number, c: Condition) {
     setR({ ...r, conditions: r.conditions.map((x, j) => (j === i ? c : x)) });
@@ -217,8 +232,8 @@ function RuleEditor({ rule, onSave, onCancel }: { rule: Rule; onSave: (r: Rule) 
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Rule">
+      <div className="modal" ref={sheet}>
         <h2>{rule.name ? "Edit rule" : "New rule"}</h2>
         <label className="field">
           <span>Name</span>
@@ -339,8 +354,9 @@ function ConditionRow({ c, onChange, onRemove }: { c: Condition; onChange: (c: C
           type="number"
           min={0}
           step="any"
-          value={typeof c.value === "number" ? c.value : 0}
-          onChange={(e) => onChange({ ...c, value: Number(e.target.value) })}
+          aria-label="Size in MB"
+          value={typeof c.value === "number" ? c.value : ""}
+          onChange={(e) => onChange({ ...c, value: e.target.value === "" ? "" : Number(e.target.value) })}
         />
       ) : isDate ? (
         <input type="date" value={String(c.value)} onChange={(e) => onChange({ ...c, value: e.target.value })} />
@@ -391,13 +407,11 @@ function IgnoreCard() {
   const cfg = useConfig();
   const [text, setText] = useState("");
   if (!cfg) return null;
-  const s = cfg.settings;
-  const patterns = s.ignore_patterns;
+  const patterns = cfg.settings.ignore_patterns;
 
-  async function save(next: string[]) {
+  async function save(change: (now: string[]) => string[]) {
     try {
-      await api.saveSettings({ ...s, ignore_patterns: next });
-      await refreshConfig();
+      await updateSettings((now) => ({ ignore_patterns: change(now.ignore_patterns) }));
     } catch (e) {
       toastError(e);
     }
@@ -417,7 +431,7 @@ function IgnoreCard() {
         {patterns.map((p) => (
           <span key={p} className="chip removable">
             <span className="mono">{p}</span>
-            <button className="chip-x" title="Remove" onClick={() => void save(patterns.filter((x) => x !== p))}>
+            <button className="chip-x" title="Remove" aria-label={`Remove ${p}`} onClick={() => void save((now) => now.filter((x) => x !== p))}>
               ×
             </button>
           </span>
@@ -428,7 +442,7 @@ function IgnoreCard() {
         onSubmit={(e) => {
           e.preventDefault();
           const p = text.trim();
-          if (p && !patterns.includes(p)) void save([...patterns, p]);
+          if (p && !patterns.includes(p)) void save((now) => [...now, p]);
           setText("");
         }}
       >
@@ -437,7 +451,7 @@ function IgnoreCard() {
         {!shortcutsIgnored && (
           <button
             type="button"
-            onClick={() => void save([...new Set([...patterns, ...SHORTCUT_PATTERNS])])}
+            onClick={() => void save((now) => [...new Set([...now, ...SHORTCUT_PATTERNS])])}
           >
             Leave shortcuts in place
           </button>

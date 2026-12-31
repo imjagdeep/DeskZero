@@ -4,11 +4,31 @@ import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FolderIcon, MoreIcon, WatchIcon } from "../components/Icons";
 import { api } from "../lib/api";
 import { fileName, parentDir } from "../lib/format";
-import { openPreview, refreshConfig, refreshStatus, toast, toastError, useConfig, useStatus } from "../lib/store";
-import type { Settings } from "../lib/types";
+import { openPreview, refreshStatus, toast, toastError, updateSettings, useConfig, useStatus } from "../lib/store";
+import type { WatchFolder } from "../lib/types";
 
 /** Ask the app to show a folder in DeskZero's own file browser. */
 export const BROWSE_EVENT = "dz-browse";
+
+/** Save the list of watch folders; false (and a message) when it failed. */
+async function saveFolders(change: (list: WatchFolder[]) => WatchFolder[]): Promise<boolean> {
+  try {
+    await updateSettings((s) => ({ watch_folders: change(s.watch_folders) }));
+    await refreshStatus();
+    return true;
+  } catch (e) {
+    toastError(e);
+    return false;
+  }
+}
+
+/** The page's button and File › Add a watch folder. */
+export async function addWatchFolder(current: WatchFolder[]) {
+  const p = await pickFolder("Watch a folder");
+  if (!p) return;
+  if (current.some((w) => w.path === p)) return toast("That folder is already watched");
+  if (await saveFolders((list) => [...list, { path: p, enabled: true }])) toast(`Watching ${fileName(p)}`);
+}
 
 export function WatchFolders() {
   const cfg = useConfig();
@@ -21,23 +41,6 @@ export function WatchFolders() {
   if (!cfg) return null;
   const s = cfg.settings;
   const reveal = os === "macos" ? "Open in Finder" : os === "windows" ? "Open in File Explorer" : "Open in Files";
-
-  async function save(next: Settings) {
-    try {
-      await api.saveSettings(next);
-      await refreshConfig();
-      await refreshStatus();
-    } catch (e) {
-      toastError(e);
-    }
-  }
-
-  async function add() {
-    const p = await pickFolder("Watch a folder");
-    if (!p) return;
-    if (s.watch_folders.some((w) => w.path === p)) return toast("That folder is already watched");
-    await save({ ...s, watch_folders: [...s.watch_folders, { path: p, enabled: true }] });
-  }
 
   async function sortNow(path: string) {
     try {
@@ -60,7 +63,7 @@ export function WatchFolders() {
         {
           label: "Stop watching",
           danger: true,
-          run: () => void save({ ...s, watch_folders: s.watch_folders.filter((w) => w.path !== path) }).then(() => toast(`Stopped watching ${fileName(path)}`)),
+          run: () => void saveFolders((list) => list.filter((w) => w.path !== path)).then((ok) => ok && toast(`Stopped watching ${fileName(path)}`)),
         },
       ],
     });
@@ -69,7 +72,7 @@ export function WatchFolders() {
   return (
     <div className="page">
       <PageHeader title="Watch folders">
-        <button className="primary" onClick={add}>Add folder…</button>
+        <button className="primary" onClick={() => void addWatchFolder(s.watch_folders)}>Add folder…</button>
       </PageHeader>
       <p className="muted">New files in these folders are sorted by your rules, even ones that arrive while DeskZero is closed.</p>
 
@@ -107,8 +110,8 @@ export function WatchFolders() {
                   aria-label={`Watch ${fileName(w.path)}`}
                   title={w.enabled ? "Watching: switch off to pause this folder" : "Paused: switch on to watch this folder"}
                   onChange={(e) => {
-                    const wf = s.watch_folders.map((x) => (x.path === w.path ? { ...x, enabled: e.target.checked } : x));
-                    void save({ ...s, watch_folders: wf });
+                    const enabled = e.target.checked;
+                    void saveFolders((list) => list.map((x) => (x.path === w.path ? { ...x, enabled } : x)));
                   }}
                 />
                 <button

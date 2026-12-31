@@ -164,7 +164,7 @@ export default function App() {
     },
     [places, goLoc, setPage],
   );
-  const here = page === "browse" && loc && !loc.kind ? loc.path : null;
+  const here = page === "browse" && loc ? loc.path : null;
   const placeHere = here ? places.find((p) => p.path === here) : undefined;
   const driveHere = here ? drives.find((d) => d.path === here) : undefined;
   const pinHere = here && cfg?.settings.pinned.includes(here) ? here : undefined;

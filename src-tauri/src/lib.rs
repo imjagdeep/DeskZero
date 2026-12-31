@@ -115,16 +115,26 @@ pub fn run() {
             }
 
             tray::build(app.handle())?;
+            let last_run = sf_engine::alive::read(&data_dir);
+            if let Some((_, waiting)) = &last_run {
+                organizer::restore_waiting(&mut app.state::<AppState>().lock(), waiting);
+            }
             organizer::restart_watcher(app.handle());
 
             // Catch up on files that reached a watch folder while DeskZero
             // was closed, then keep a heartbeat for the next start.
-            if let Some(since) = sf_engine::alive::read(&data_dir) {
+            if let Some((since, _)) = last_run {
                 organizer::catch_up(app.handle(), since);
             }
             let heartbeat_dir = data_dir.clone();
+            let heartbeat_app = app.handle().clone();
             std::thread::spawn(move || loop {
-                if let Err(e) = sf_engine::alive::write(&heartbeat_dir) {
+                let waiting = heartbeat_app
+                    .state::<AppState>()
+                    .lock()
+                    .pending_watch
+                    .clone();
+                if let Err(e) = sf_engine::alive::write(&heartbeat_dir, waiting) {
                     tracing::warn!("could not write the heartbeat: {e}");
                 }
                 std::thread::sleep(std::time::Duration::from_secs(60));

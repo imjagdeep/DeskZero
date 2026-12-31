@@ -3,7 +3,7 @@
 //! through the planner and mover instead, so it lands in History and can be
 //! undone. Nothing here deletes permanently.
 
-use crate::fsutil::free_target;
+use crate::fsutil::{free_target, occupied};
 use crate::types::{PlanStatus, PlannedOp};
 use std::fs;
 use std::io;
@@ -55,10 +55,7 @@ pub fn rename(path: &Path, new_name: &str) -> io::Result<PathBuf> {
         .parent()
         .ok_or_else(|| invalid(format!("{} can't be renamed", path.display())))?;
     let target = parent.join(new_name);
-    let case_only = path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase());
-    if !case_only && fs::symlink_metadata(&target).is_ok() {
+    if occupied(path, &target) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("\"{new_name}\" already exists here"),
@@ -96,7 +93,8 @@ pub struct Outcome {
 }
 
 /// Copy files and folders into `dest`. Name clashes (also pasting into the
-/// same folder) get "name (1)". Symlinks inside folders are skipped.
+/// same folder) get "name (1)". Links inside folders stay links (a Mac app
+/// doesn't start without its own); Windows skips them.
 pub fn copy_into(srcs: &[PathBuf], dest: &Path) -> Outcome {
     let mut out = Outcome::default();
     for src in srcs {
@@ -137,6 +135,9 @@ fn copy_dir(src: &Path, target: &Path) -> io::Result<()> {
             fs::create_dir_all(&to)?;
         } else if ft.is_file() {
             fs::copy(entry.path(), &to)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &to)?;
         }
     }
     Ok(())
@@ -205,13 +206,28 @@ pub fn trash(paths: &[PathBuf]) -> Result<(), String> {
         .map_err(|e| format!("couldn't move to the Trash: {e}"))
 }
 
+/// `trash` for each item on its own, so one that can't be moved (open in
+/// another program, no permission) doesn't hide what happened to the others.
+pub fn trash_each(paths: &[PathBuf]) -> Outcome {
+    let mut out = Outcome::default();
+    for path in paths {
+        match trash(std::slice::from_ref(path)) {
+            Ok(()) => out.done.push(path.clone()),
+            Err(e) => out.failed.push((path.clone(), e)),
+        }
+    }
+    out
+}
+
 /// Put items back from the Trash / Recycle Bin to where they were (undo of
 /// `trash`). The most recently deleted item wins when the same path was
-/// deleted twice. Returns how many were restored.
+/// deleted twice. Returns the paths that were restored; the others are no
+/// longer in the Trash.
 #[cfg(not(target_os = "macos"))]
-pub fn restore_from_trash(paths: &[PathBuf]) -> Result<usize, String> {
+pub fn restore_from_trash(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let all = trash::os_limited::list().map_err(|e| format!("couldn't read the Trash: {e}"))?;
     let mut picked: Vec<trash::TrashItem> = Vec::new();
+    let mut restored = Vec::new();
     for want in paths {
         let newest = all
             .iter()
@@ -219,16 +235,16 @@ pub fn restore_from_trash(paths: &[PathBuf]) -> Result<usize, String> {
             .max_by_key(|it| it.time_deleted);
         if let Some(it) = newest {
             picked.push(it.clone());
+            restored.push(want.clone());
         }
     }
-    let n = picked.len();
     trash::os_limited::restore_all(picked).map_err(|e| format!("couldn't put it back: {e}"))?;
-    Ok(n)
+    Ok(restored)
 }
 
 /// macOS gives apps no way to put Trash items back; Finder's "Put Back" does.
 #[cfg(target_os = "macos")]
-pub fn restore_from_trash(_paths: &[PathBuf]) -> Result<usize, String> {
+pub fn restore_from_trash(_paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Err("On a Mac, open the Trash in Finder and choose Put Back.".into())
 }
 
@@ -303,6 +319,30 @@ mod tests {
         assert!(upper.ends_with("A.txt"));
         assert!(rename(&upper, "c.txt").is_ok());
         assert!(tmp.path().join("c.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_folder_keeps_its_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Demo.app");
+        fs::create_dir_all(app.join("A")).unwrap();
+        std::os::unix::fs::symlink("A", app.join("Current")).unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let out = copy_into(&[app], &dest);
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let link = fs::read_link(dest.join("Demo.app/Current")).unwrap();
+        assert_eq!(link, PathBuf::from("A"));
+    }
+
+    #[test]
+    fn a_missing_item_is_reported_not_moved_to_the_trash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone.txt");
+        let out = trash_each(std::slice::from_ref(&gone));
+        assert!(out.done.is_empty());
+        assert_eq!(out.failed[0].0, gone);
     }
 
     #[test]

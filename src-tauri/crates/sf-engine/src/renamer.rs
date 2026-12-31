@@ -12,7 +12,7 @@
 //! Everything else is literal text. The template must produce a name;
 //! applying is a separate step so the UI can always preview first.
 
-use crate::fsutil::{free_target, paths_equal};
+use crate::fsutil::{already_there, free_target, occupied, paths_equal};
 use crate::plan::file_meta;
 use std::fs;
 use std::io;
@@ -161,7 +161,12 @@ pub fn apply_rename(ops: &[RenameOp]) -> (usize, Vec<(PathBuf, String)>) {
             renamed += 1; // already the desired name
             continue;
         }
-        match fs::rename(&op.src, &op.dst) {
+        let result = if occupied(&op.src, &op.dst) {
+            Err(already_there(&op.dst))
+        } else {
+            fs::rename(&op.src, &op.dst)
+        };
+        match result {
             Ok(()) => renamed += 1,
             Err(e) => failed.push((op.src.clone(), e.to_string())),
         }
@@ -265,5 +270,18 @@ mod tests {
         assert_eq!(n, 1);
         assert!(failed.is_empty());
         assert!(tmp.path().join("renamed-x.txt").exists());
+    }
+
+    #[test]
+    fn apply_never_replaces_a_file_that_appeared_since() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("x.txt");
+        fs::write(&a, b"1").unwrap();
+        let ops = plan_rename(std::slice::from_ref(&a), "new-{original_name}").unwrap();
+        fs::write(tmp.path().join("new-x.txt"), b"mine").unwrap();
+        let (n, failed) = apply_rename(&ops);
+        assert_eq!((n, failed.len()), (0, 1));
+        assert_eq!(fs::read(tmp.path().join("new-x.txt")).unwrap(), b"mine");
+        assert!(a.exists());
     }
 }

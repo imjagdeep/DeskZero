@@ -4,9 +4,11 @@
 
 import { useEffect, useState } from "react";
 import { api, errorText } from "../lib/api";
-import { fileName } from "../lib/format";
+import { fileName, plural } from "../lib/format";
 import { toast, toastError } from "../lib/store";
 import type { RenameRow } from "../lib/types";
+import { toastUndo } from "../lib/undo";
+import { useSheet } from "./Common";
 
 const TOKENS: { token: string; help: string }[] = [
   { token: "{date}", help: "date taken or modified" },
@@ -38,11 +40,7 @@ export function RenameSheet({ paths, onClose, onDone }: { paths: string[]; onClo
     };
   }, [paths, template]);
 
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && (e.preventDefault(), onClose());
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [onClose]);
+  const sheet = useSheet(onClose);
 
   const changes = rows?.filter((r) => !r.skipped && r.src !== r.dst).length ?? 0;
 
@@ -50,7 +48,8 @@ export function RenameSheet({ paths, onClose, onDone }: { paths: string[]; onClo
     setBusy(true);
     try {
       const r = await api.renameApply(paths, template);
-      toast(`${r.moved} renamed${r.failed.length ? `, ${r.failed.length} failed` : ""}`, r.failed.length > 0);
+      if (r.moved) void toastUndo(`${plural(r.moved, "file")} renamed`);
+      for (const x of r.failed.slice(0, 3)) toast(`${fileName(x.path)}: ${x.error}`, true);
       onDone();
     } catch (e) {
       toastError(e);
@@ -60,14 +59,15 @@ export function RenameSheet({ paths, onClose, onDone }: { paths: string[]; onClo
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Rename files" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal rename-card">
-        <h2>Rename {paths.length} files</h2>
+      <div className="modal rename-card" ref={sheet}>
+        <h2>Rename {plural(paths.length, "file")}</h2>
         <input
           className="mono"
           value={template}
           onChange={(e) => setTemplate(e.target.value)}
           aria-label="New name pattern"
           spellCheck={false}
+          onKeyDown={(e) => e.key === "Enter" && !busy && changes > 0 && void apply()}
           autoFocus
         />
         <div className="chips">

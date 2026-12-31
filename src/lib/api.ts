@@ -69,7 +69,8 @@ export const api = {
   moveItems: (paths: string[], dest: string) => invoke<RunSummary>("move_items", { paths, dest }),
   recordAction: (kind: "move" | "created" | "trashed", label: string, items: { src: string; dst: string }[]) =>
     invoke<void>("record_action", { kind, label, items }),
-  trashItems: (paths: string[]) => invoke<void>("trash_items", { paths }),
+  /** Moves what it can to the Trash; says which failed and why. */
+  trashItems: (paths: string[]) => invoke<Outcome>("trash_items", { paths }),
   thumbnails: (paths: string[]) => invoke<Record<string, string>>("thumbnails", { paths }),
   drives: () => invoke<Drive[]>("drives"),
   diskSpace: (path: string) => invoke<[number, number] | null>("disk_space", { path }),

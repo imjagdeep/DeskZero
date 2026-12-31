@@ -3,7 +3,7 @@
 //! Nothing here moves or changes a file.
 
 use crate::classify::classify;
-use crate::fsutil::is_hidden_or_system;
+use crate::fsutil::{is_hidden_or_system, is_package};
 use crate::types::Category;
 use std::fs;
 use std::io;
@@ -15,7 +15,10 @@ pub struct Item {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
-    /// File size; 0 for folders (see `folder_size` for those).
+    /// An app or library on a Mac: a folder on disk, but shown and opened as
+    /// one file, like Finder does. `is_dir` is false then.
+    pub is_package: bool,
+    /// File size; 0 for folders and packages (see `folder_size` for those).
     pub size_bytes: u64,
     pub modified: Option<SystemTime>,
     /// Files only.
@@ -40,13 +43,15 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Item>> {
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = md.is_dir();
+        let is_package = cfg!(target_os = "macos") && md.is_dir() && is_package(&path);
+        let is_dir = md.is_dir() && !is_package;
         out.push(Item {
             category: (!is_dir).then(|| classify(&name)),
             children: is_dir.then(|| count_children(&path, show_hidden)).flatten(),
-            size_bytes: if is_dir { 0 } else { md.len() },
+            size_bytes: if md.is_dir() { 0 } else { md.len() },
             modified: md.modified().ok(),
             is_dir,
+            is_package,
             path,
             name,
         });
@@ -130,6 +135,16 @@ mod tests {
         assert_eq!(items[1].category, Some(Category::Videos));
         assert_eq!(items[2].category, Some(Category::Documents));
         assert_eq!(items[2].size_bytes, 42);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_is_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("Notes.app/Contents")).unwrap();
+        let items = list_dir(tmp.path(), false).unwrap();
+        assert!(items[0].is_package && !items[0].is_dir);
+        assert_eq!(items[0].children, None);
     }
 
     #[test]

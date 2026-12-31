@@ -279,6 +279,22 @@ pub fn run_plan(g: &mut Inner, plan: &[PlannedOp]) -> RunSummary {
     }
 }
 
+/// Files that were waiting for a yes when DeskZero last ran go back on the
+/// list, if they are still there and their folder is still watched.
+pub fn restore_waiting(g: &mut Inner, waiting: &[PathBuf]) {
+    for p in waiting {
+        let watched = g
+            .cfg
+            .settings
+            .watch_folders
+            .iter()
+            .any(|w| w.enabled && p.parent() == Some(w.path.as_path()));
+        if watched && p.is_file() && !g.pending_watch.contains(p) {
+            g.pending_watch.push(p.clone());
+        }
+    }
+}
+
 /// Files that arrived in watch folders while DeskZero was closed (restart,
 /// update, reboot) are handled like new arrivals: queued for confirmation,
 /// or organized right away when confirmation is off.
@@ -341,17 +357,21 @@ pub fn plan_watch_folder(g: &Inner, folder: &Path) -> Result<Vec<PlannedOp>, Str
 pub fn pending_plan(g: &mut Inner) -> Vec<PlannedOp> {
     g.pending_super.retain(|p| p.exists());
     g.pending_watch.retain(|p| p.exists());
-    let mut plan = sf_engine::plan_inputs(
+    // One batch for the mover, so the two parts must not share a target.
+    let mut claimed = std::collections::HashSet::new();
+    let mut plan = sf_engine::plan::plan_inputs_after(
         &g.pending_super,
         &g.cfg.rules,
         &g.cfg.settings,
         PlanMode::OrganizeRoot,
+        &mut claimed,
     );
-    plan.extend(sf_engine::plan_inputs(
+    plan.extend(sf_engine::plan::plan_inputs_after(
         &g.pending_watch,
         &g.cfg.rules,
         &g.cfg.settings,
         PlanMode::WatchFolder,
+        &mut claimed,
     ));
     plan
 }

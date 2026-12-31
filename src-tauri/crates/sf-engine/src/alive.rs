@@ -1,7 +1,8 @@
 //! When DeskZero was last running, so files that land in a watch folder
 //! while it is closed (restart, update, reboot) are still picked up at the
 //! next start. The app writes a heartbeat every minute; at start it reads the
-//! previous one and treats files that arrived after it as new.
+//! previous one and treats files that arrived after it as new. Files that were
+//! still waiting for a yes are kept with it, so quitting doesn't forget them.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -15,23 +16,30 @@ pub const ALIVE_FILE: &str = "alive.json";
 struct Alive {
     /// Unix seconds.
     last_alive: u64,
+    /// Files in watch folders waiting for a confirmed organize.
+    #[serde(default)]
+    waiting: Vec<PathBuf>,
 }
 
-/// The last heartbeat, or `None` on the first run (nothing to catch up).
-pub fn read(data_dir: &Path) -> Option<SystemTime> {
+/// The last heartbeat and the files that were waiting then, or `None` on the
+/// first run (nothing to catch up).
+pub fn read(data_dir: &Path) -> Option<(SystemTime, Vec<PathBuf>)> {
     let text = fs::read_to_string(data_dir.join(ALIVE_FILE)).ok()?;
     let a: Alive = serde_json::from_str(&text).ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(a.last_alive))
+    Some((UNIX_EPOCH + Duration::from_secs(a.last_alive), a.waiting))
 }
 
 /// Record "running now". Write-then-rename so a crash never leaves half a file.
-pub fn write(data_dir: &Path) -> io::Result<()> {
+pub fn write(data_dir: &Path, waiting: Vec<PathBuf>) -> io::Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let text = serde_json::to_string(&Alive { last_alive: now })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let text = serde_json::to_string(&Alive {
+        last_alive: now,
+        waiting,
+    })
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let tmp = data_dir.join("alive.json.tmp");
     fs::write(&tmp, text)?;
     fs::rename(&tmp, data_dir.join(ALIVE_FILE))
@@ -69,10 +77,21 @@ mod tests {
     fn heartbeat_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read(dir.path()).is_none(), "first run has no heartbeat");
-        write(dir.path()).unwrap();
-        let t = read(dir.path()).unwrap();
+        let waiting = vec![PathBuf::from("/x/bill.pdf")];
+        write(dir.path(), waiting.clone()).unwrap();
+        let (t, kept) = read(dir.path()).unwrap();
+        assert_eq!(kept, waiting);
         let age = SystemTime::now().duration_since(t).unwrap();
         assert!(age < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_heartbeat_from_an_older_version_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(ALIVE_FILE), r#"{"last_alive":60}"#).unwrap();
+        let (t, waiting) = read(dir.path()).unwrap();
+        assert_eq!(t, UNIX_EPOCH + Duration::from_secs(60));
+        assert!(waiting.is_empty());
     }
 
     #[test]

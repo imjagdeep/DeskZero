@@ -8,11 +8,12 @@
 //!   the final name) → PlannedOp
 
 use crate::classify;
-use crate::fsutil::{dest_exists, paths_equal, probe_free_name};
+use crate::fsutil::{claim_key, dest_exists, free_unclaimed, is_package, paths_equal};
 use crate::rules;
 use crate::types::{
     ConflictPolicy, Destination, FileMeta, PlanMode, PlanStatus, PlannedOp, Rule, Settings,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -82,11 +83,26 @@ pub fn plan_inputs(
     settings: &Settings,
     mode: PlanMode,
 ) -> Vec<PlannedOp> {
+    plan_inputs_after(inputs, rules, settings, mode, &mut HashSet::new())
+}
+
+/// `plan_inputs` for a plan that runs together with an earlier one:
+/// `claimed` holds the targets already handed out (`claim_key`s) and gets
+/// this plan's added. The disk alone can't tell: two files called
+/// `invoice.pdf` from two folders would both get the same free target, and
+/// the second would replace the first.
+pub fn plan_inputs_after(
+    inputs: &[PathBuf],
+    rules: &[Rule],
+    settings: &Settings,
+    mode: PlanMode,
+    claimed: &mut HashSet<String>,
+) -> Vec<PlannedOp> {
     let mut out = Vec::new();
     for input in inputs {
         // Expand directories one level at a time via walkdir-free recursion
         // so symlinks inside are never followed.
-        plan_one(input, rules, settings, mode, &mut out);
+        plan_one(input, rules, settings, mode, claimed, &mut out);
     }
     out
 }
@@ -96,6 +112,7 @@ fn plan_one(
     rules: &[Rule],
     settings: &Settings,
     mode: PlanMode,
+    claimed: &mut HashSet<String>,
     out: &mut Vec<PlannedOp>,
 ) {
     // desktop.ini, Thumbs.db, .DS_Store, Office lock files and anything the
@@ -114,12 +131,22 @@ fn plan_one(
     };
 
     if meta.is_dir && !meta.is_symlink {
+        // An app or a photo library looks like a folder but is one thing.
+        if is_package(path) {
+            out.push(skipped(
+                path,
+                path,
+                "an app or library, left in one piece".into(),
+                0,
+            ));
+            return;
+        }
         // Directories are traversed, not moved. This keeps the model simple
         // and avoids whole-tree moves into rule destinations.
         match fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries.flatten() {
-                    plan_one(&entry.path(), rules, settings, mode, out);
+                    plan_one(&entry.path(), rules, settings, mode, claimed, out);
                 }
             }
             Err(e) => out.push(skipped(
@@ -133,10 +160,16 @@ fn plan_one(
     }
 
     // Symlinks: plan to move the link itself, never the target.
-    out.push(plan_file(&meta, rules, settings, mode));
+    out.push(plan_file(&meta, rules, settings, mode, claimed));
 }
 
-fn plan_file(meta: &FileMeta, rules: &[Rule], settings: &Settings, mode: PlanMode) -> PlannedOp {
+fn plan_file(
+    meta: &FileMeta,
+    rules: &[Rule],
+    settings: &Settings,
+    mode: PlanMode,
+    claimed: &mut HashSet<String>,
+) -> PlannedOp {
     let src = meta.path.clone();
 
     let mut rename: Option<String> = None;
@@ -215,51 +248,45 @@ fn plan_file(meta: &FileMeta, rules: &[Rule], settings: &Settings, mode: PlanMod
 
     // Conflict pre-check ---------------------------------------------------
 
-    match dest_exists(&dst) {
-        Ok(true) => match settings.conflict_policy {
-            ConflictPolicy::Rename => match probe_free_name(&dst) {
-                Ok(free) => PlannedOp {
-                    src,
-                    dst: free,
-                    status: PlanStatus::Move { replace: false },
-                    rule_id,
-                    rule_name,
-                    size_bytes: meta.size_bytes,
-                },
-                Err(e) => skipped(&src, &dst, format!("{e}"), meta.size_bytes),
+    // Taken by a file earlier in this batch, or by one already on disk.
+    let in_batch = claimed.contains(&claim_key(&dst));
+    let on_disk = match dest_exists(&dst) {
+        Ok(exists) => exists,
+        Err(e) => {
+            return skipped(
+                &src,
+                &dst,
+                format!("cannot check destination: {e}"),
+                meta.size_bytes,
+            )
+        }
+    };
+    let (dst, status) = if !in_batch && !on_disk {
+        (dst, PlanStatus::Move { replace: false })
+    } else {
+        match settings.conflict_policy {
+            ConflictPolicy::Skip => {
+                return skipped(&src, &dst, "already exists".into(), meta.size_bytes)
+            }
+            ConflictPolicy::Replace if !in_batch => (dst, PlanStatus::Move { replace: true }),
+            ConflictPolicy::Ask if !in_batch => (dst, PlanStatus::NeedsDecision),
+            // Two new files with one name: always keep both.
+            _ => match free_unclaimed(&dst, claimed) {
+                Ok(free) => (free, PlanStatus::Move { replace: false }),
+                Err(e) => return skipped(&src, &dst, format!("{e}"), meta.size_bytes),
             },
-            ConflictPolicy::Skip => skipped(&src, &dst, "already exists".into(), meta.size_bytes),
-            ConflictPolicy::Replace => PlannedOp {
-                src,
-                dst,
-                status: PlanStatus::Move { replace: true },
-                rule_id,
-                rule_name,
-                size_bytes: meta.size_bytes,
-            },
-            ConflictPolicy::Ask => PlannedOp {
-                src,
-                dst,
-                status: PlanStatus::NeedsDecision,
-                rule_id,
-                rule_name,
-                size_bytes: meta.size_bytes,
-            },
-        },
-        Ok(false) => PlannedOp {
-            src,
-            dst,
-            status: PlanStatus::Move { replace: false },
-            rule_id,
-            rule_name,
-            size_bytes: meta.size_bytes,
-        },
-        Err(e) => skipped(
-            &src,
-            &dst,
-            format!("cannot check destination: {e}"),
-            meta.size_bytes,
-        ),
+        }
+    };
+    if matches!(status, PlanStatus::Move { .. }) {
+        claimed.insert(claim_key(&dst));
+    }
+    PlannedOp {
+        src,
+        dst,
+        status,
+        rule_id,
+        rule_name,
+        size_bytes: meta.size_bytes,
     }
 }
 
@@ -578,6 +605,72 @@ mod tests {
             plan[0].status,
             PlanStatus::Move { replace: false }
         ));
+    }
+
+    #[test]
+    fn same_name_from_two_folders_never_shares_a_target() {
+        for policy in [
+            ConflictPolicy::Rename,
+            ConflictPolicy::Replace,
+            ConflictPolicy::Ask,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sf = tmp.path().join("DeskZero");
+            fs::create_dir_all(&sf).unwrap();
+            let mut inputs = Vec::new();
+            for (dir, name) in [("a", "invoice.pdf"), ("b", "Invoice.pdf")] {
+                fs::create_dir_all(tmp.path().join(dir)).unwrap();
+                inputs.push(tmp.path().join(dir).join(name));
+                fs::write(inputs.last().unwrap(), dir).unwrap();
+            }
+            let settings = Settings {
+                conflict_policy: policy,
+                ..settings_with_super(&sf)
+            };
+            let plan = plan_inputs(&inputs, &[], &settings, PlanMode::OrganizeRoot);
+            let docs = sf.join("Documents");
+            assert_eq!(plan[0].dst, docs.join("invoice.pdf"));
+            assert_eq!(plan[1].dst, docs.join("Invoice (1).pdf"));
+            assert!(plan
+                .iter()
+                .all(|op| op.status == PlanStatus::Move { replace: false }));
+        }
+    }
+
+    #[test]
+    fn a_second_plan_knows_the_first_ones_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sf = tmp.path().join("DeskZero");
+        fs::create_dir_all(tmp.path().join("other")).unwrap();
+        let one = tmp.path().join("a.pdf");
+        let two = tmp.path().join("other").join("a.pdf");
+        fs::write(&one, b"1").unwrap();
+        fs::write(&two, b"2").unwrap();
+        let s = settings_with_super(&sf);
+        let mut claimed = HashSet::new();
+        let mode = PlanMode::OrganizeRoot;
+        let first = plan_inputs_after(&[one], &[], &s, mode, &mut claimed);
+        let second = plan_inputs_after(&[two], &[], &s, mode, &mut claimed);
+        assert_eq!(first[0].dst, sf.join("Documents").join("a.pdf"));
+        assert_eq!(second[0].dst, sf.join("Documents").join("a (1).pdf"));
+    }
+
+    #[test]
+    fn apps_and_libraries_are_not_taken_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sf = tmp.path().join("DeskZero");
+        let app = tmp.path().join("pile").join("Notes.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(app.join("Contents").join("icon.png"), b"x").unwrap();
+        let plan = plan_inputs(
+            &[tmp.path().join("pile")],
+            &[],
+            &settings_with_super(&sf),
+            PlanMode::OrganizeRoot,
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].src, app);
+        assert!(matches!(plan[0].status, PlanStatus::Skip { .. }));
     }
 
     #[test]

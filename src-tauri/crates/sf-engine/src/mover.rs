@@ -7,6 +7,7 @@
 //! - records everything it did into history (including per-item failures)
 //! - `NeedsDecision` ops never execute here; the caller resolves them first
 
+use crate::fsutil::{already_there, free_target, occupied};
 use crate::history::{self, FailedItem, HistoryEntry, HistoryItem, HistoryKind};
 use crate::types::{PlanStatus, PlannedOp};
 use std::fs;
@@ -184,9 +185,19 @@ fn move_one(op: &PlannedOp, replace: bool, quarantine_dir: &Path) -> io::Result<
         // Never destroy content: park the replaced file in the quarantine
         // area instead of deleting it. Undo moves it back.
         fs::create_dir_all(quarantine_dir)?;
-        let stash = quarantine_dir.join(op.quarantine_name());
-        move_raw(&op.dst, &stash)?;
-        move_with_retry(&op.src, &op.dst)?;
+        // The same two files can be replaced again later: never reuse a name.
+        let stash = free_target(&quarantine_dir.join(op.quarantine_name()), &[])?;
+        move_with_retry(&op.dst, &stash)?;
+        if let Err(e) = move_with_retry(&op.src, &op.dst) {
+            // Nothing came in: put the old file back where it was.
+            if let Err(back) = move_raw(&stash, &op.dst) {
+                return Err(io::Error::new(
+                    back.kind(),
+                    format!("{e}; the old file is kept at {}", stash.display()),
+                ));
+            }
+            return Err(e);
+        }
         return Ok(Some(stash));
     }
     move_with_retry(&op.src, &op.dst)?;
@@ -211,7 +222,7 @@ impl PlannedOp {
     }
 }
 
-/// Move with locked-file retry: 250 ms, 500 ms, 1 s, 2 s, 4 s (~8 s total).
+/// Move with locked-file retry (Windows): 250 ms, 500 ms, 1 s, 2 s.
 fn move_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
     let delays = [250u64, 500, 1000, 2000, 4000];
     let mut last_err: Option<io::Error> = None;
@@ -229,31 +240,33 @@ fn move_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
     Err(last_err.expect("retry loop returned without result"))
 }
 
-/// Errors worth retrying: sharing violations, access denied, transient
-/// path-not-found (a parent directory mid-creation, a drive enumerating).
+/// Errors that pass by themselves: another program has the file open, which
+/// only Windows refuses. A missing file or a folder without permission stays
+/// that way, so waiting would only hold everything up.
 fn is_transient(e: &io::Error) -> bool {
-    use io::ErrorKind::*;
-    match e.kind() {
-        PermissionDenied | NotFound => true,
-        _ => {
-            // Windows raw codes: 32 = SHARING_VIOLATION, 5 = ACCESS_DENIED.
-            #[cfg(windows)]
-            {
-                const ERROR_SHARING_VIOLATION: i32 = 32;
-                const ERROR_ACCESS_DENIED: i32 = 5;
-                const ERROR_CLOUD_FILE_NOT_SUPPORTED: i32 = 395;
-                if let Some(code) = e.raw_os_error() {
-                    return matches!(code, ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
-                        || code == ERROR_CLOUD_FILE_NOT_SUPPORTED;
-                }
-            }
-            false
-        }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_CLOUD_FILE_NOT_SUPPORTED: i32 = 395;
+        matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_CLOUD_FILE_NOT_SUPPORTED)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
     }
 }
 
-/// Rename, falling back to copy+remove for cross-volume moves.
+/// Rename, falling back to copy+remove for cross-volume moves. Never
+/// replaces a file that is already at `dst` (a plain rename would).
 fn move_raw(src: &Path, dst: &Path) -> io::Result<()> {
+    if occupied(src, dst) {
+        return Err(already_there(dst));
+    }
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
@@ -303,16 +316,34 @@ const EXDEV: i32 = 18;
 
 fn copy_remove(src: &Path, dst: &Path) -> io::Result<()> {
     if src.is_dir() {
-        // The planner only moves files/symlinks; a directory here means a
-        // race with another process — refuse rather than recurse blindly.
+        // Not something to do halfway: a folder is copied by the user, then
+        // the original deleted once the copy is there.
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "refusing to copy a directory across volumes",
+            "a folder can't be moved to another drive; copy it there, then delete this one",
         ));
     }
-    fs::copy(src, dst)?;
-    fs::remove_file(src)?;
-    Ok(())
+    let modified = fs::metadata(src).and_then(|m| m.modified());
+    let moved = fs::copy(src, dst).and_then(|_| {
+        // A copy is dated today; sorting by date needs the real one.
+        let dated = modified.and_then(|t| {
+            fs::File::options()
+                .write(true)
+                .open(dst)
+                .and_then(|f| f.set_modified(t))
+        });
+        if let Err(e) = dated {
+            tracing::debug!("kept today's date on {}: {e}", dst.display());
+        }
+        fs::remove_file(src)
+    });
+    if moved.is_err() {
+        // The original is still there: don't leave half a file or a second one.
+        if let Err(e) = fs::remove_file(dst) {
+            tracing::debug!("no partial copy to remove at {}: {e}", dst.display());
+        }
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -472,5 +503,107 @@ mod tests {
         assert!(incoming.exists(), "asked file must stay put");
         assert_eq!(result.skipped.len(), 1);
         assert!(result.entry.items.is_empty());
+    }
+
+    fn planned(src: &Path, dst: &Path, replace: bool) -> PlannedOp {
+        PlannedOp {
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+            status: PlanStatus::Move { replace },
+            rule_id: None,
+            rule_name: None,
+            size_bytes: 1,
+        }
+    }
+
+    #[test]
+    fn a_file_that_appeared_after_planning_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"mine").unwrap();
+        let err = move_one(&planned(&src, &dst, false), false, tmp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"mine");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+    }
+
+    #[test]
+    fn undo_does_not_replace_a_newer_file_with_the_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("report.pdf");
+        let dst = tmp.path().join("Documents").join("report.pdf");
+        let hist = tmp.path().join("history.jsonl");
+        let quarantine = tmp.path().join("q");
+        fs::write(&src, b"old").unwrap();
+        let mut counter = 0u64;
+        let done = execute(
+            &[planned(&src, &dst, false)],
+            &hist,
+            &quarantine,
+            &mut counter,
+            AskResolution::Skip,
+        )
+        .unwrap();
+        fs::write(&src, b"downloaded again").unwrap();
+
+        let undone = undo(&done.entry, &hist, &mut counter).unwrap();
+        assert_eq!(undone.failed.len(), 1);
+        assert!(undone.items.is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"downloaded again");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+    }
+
+    #[test]
+    fn replacing_twice_keeps_both_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let quarantine = tmp.path().join("q");
+        fs::write(&dst, b"one").unwrap();
+        for text in ["two", "three"] {
+            fs::write(&src, text).unwrap();
+            move_one(&planned(&src, &dst, true), true, &quarantine).unwrap();
+        }
+        let mut kept: Vec<String> = fs::read_dir(&quarantine)
+            .unwrap()
+            .flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["one", "two"]);
+        assert_eq!(fs::read(&dst).unwrap(), b"three");
+    }
+
+    #[test]
+    fn a_failed_replace_puts_the_old_file_back_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&dst, b"mine").unwrap();
+        let start = std::time::Instant::now();
+        assert!(move_one(&planned(&gone, &dst, true), true, &tmp.path().join("q")).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"mine");
+        assert!(start.elapsed() < Duration::from_millis(250), "no waiting");
+    }
+
+    #[test]
+    fn a_move_to_another_drive_keeps_the_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"x").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let before = fs::metadata(&src).unwrap().modified().unwrap();
+        copy_remove(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), before);
     }
 }
