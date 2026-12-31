@@ -279,6 +279,22 @@ pub fn run_plan(g: &mut Inner, plan: &[PlannedOp]) -> RunSummary {
     }
 }
 
+/// Files that were waiting for a yes when DeskZero last ran go back on the
+/// list, if they are still there and their folder is still watched.
+pub fn restore_waiting(g: &mut Inner, waiting: &[PathBuf]) {
+    for p in waiting {
+        let watched = g
+            .cfg
+            .settings
+            .watch_folders
+            .iter()
+            .any(|w| w.enabled && p.parent() == Some(w.path.as_path()));
+        if watched && p.is_file() && !g.pending_watch.contains(p) {
+            g.pending_watch.push(p.clone());
+        }
+    }
+}
+
 /// Files that arrived in watch folders while DeskZero was closed (restart,
 /// update, reboot) are handled like new arrivals: queued for confirmation,
 /// or organized right away when confirmation is off.
