@@ -64,8 +64,23 @@ export function describe(e: HistoryEntry): string {
 
 /** Undo the most recent action, from the browser or the organizer. */
 export async function undoLast() {
+  try {
+    const e = undoable(await api.getHistory());
+    if (!e) return toast("Nothing to undo");
+    await undoEntry(e);
+  } catch (err) {
+    toastError(err);
+  }
+}
+
+/** Say what was just done, with an Undo button for exactly that action.
+ *  Call it once the action is in History. */
+export async function toastUndo(text: string) {
   const e = undoable(await api.getHistory().catch(() => []));
-  if (!e) return toast("Nothing to undo");
+  toast(text, false, e ? { label: "Undo", run: () => void undoEntry(e) } : undefined);
+}
+
+async function undoEntry(e: HistoryEntry) {
   try {
     const r = await api.undoBatch(e.id);
     toast(`Undid: ${describe(e)}${r.failed.length ? ` (${r.failed.length} couldn't be)` : ""}`, r.failed.length > 0);

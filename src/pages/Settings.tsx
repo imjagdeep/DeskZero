@@ -4,7 +4,7 @@ import { FolderField, PageHeader, pickFolder } from "../components/Common";
 import { DeskLabTools } from "../components/DeskLab";
 import { ShortcutField } from "../components/ShortcutField";
 import { api } from "../lib/api";
-import { refreshConfig, refreshStatus, toast, toastError, useConfig } from "../lib/store";
+import { refreshStatus, toast, toastError, updateSettings, useConfig } from "../lib/store";
 import type { ConflictPolicy, FinderInfo, Settings as S, Theme } from "../lib/types";
 import { getVersion } from "@tauri-apps/api/app";
 import { checkAndDownload, installNow, useUpdate } from "../lib/updates";
@@ -22,8 +22,7 @@ export function Settings() {
 
   async function save(patch: Partial<S>): Promise<boolean> {
     try {
-      await api.saveSettings({ ...s, ...patch });
-      await refreshConfig();
+      await updateSettings(() => patch);
       await refreshStatus();
       return true;
     } catch (e) {
@@ -59,12 +58,14 @@ export function Settings() {
                     value={s.start_folder ? "custom" : "downloads"}
                     onChange={async (e) => {
                       if (e.target.value === "downloads") return void save({ start_folder: null });
+                      if (e.target.value !== "pick") return;
                       const p = await pickFolder("Folder DeskZero opens on");
                       if (p) await save({ start_folder: p });
                     }}
                   >
                     <option value="downloads">Downloads</option>
-                    <option value="custom">{s.start_folder ?? "A folder I choose…"}</option>
+                    {s.start_folder && <option value="custom">{s.start_folder}</option>}
+                    <option value="pick">{s.start_folder ? "Another folder…" : "A folder I choose…"}</option>
                   </select>
                 </label>
                 <label className="check">
@@ -111,16 +112,7 @@ export function Settings() {
               </label>
               <label className="field">
                 <span>Keep undo history for (days)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={3650}
-                  value={s.keep_history_days}
-                  onChange={(e) => {
-                    const n = Math.round(Number(e.target.value));
-                    if (n >= 1 && n <= 3650) void save({ keep_history_days: n });
-                  }}
-                />
+                <DaysField value={s.keep_history_days} onSave={(n) => void save({ keep_history_days: n })} />
               </label>
               <p className="muted small">Copy and paste keep both files when names clash. Anything DeskZero changes can be undone from History.</p>
             </section>
@@ -212,6 +204,30 @@ export function Settings() {
   );
 }
 
+/** Saved when you leave the field or press Enter, never while typing: "365"
+ *  passes through "3", which would throw away older history. */
+function DaysField({ value, onSave }: { value: number; onSave: (n: number) => void }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  function commit() {
+    const n = Math.min(3650, Math.max(1, Math.round(Number(text))));
+    if (!text.trim() || !Number.isFinite(n)) return setText(String(value));
+    setText(String(n));
+    if (n !== value) onSave(n);
+  }
+  return (
+    <input
+      type="number"
+      min={1}
+      max={3650}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && commit()}
+    />
+  );
+}
+
 type Tab = "files" | "editing" | "features" | "advanced" | "about";
 const TABS: { id: Tab; label: string }[] = [
   { id: "files", label: "Files" },
@@ -256,7 +272,7 @@ function SearchSection({ settings: s, save }: SectionProps) {
         s.search_roots.map((r) => (
           <div className="list-row" key={r}>
             <span title={r}>{r}</span>
-            <button className="link danger" onClick={() => void save({ search_roots: s.search_roots.filter((x) => x !== r) })}>
+            <button className="link danger" aria-label={`Stop searching ${r}`} onClick={() => void save({ search_roots: s.search_roots.filter((x) => x !== r) })}>
               Remove
             </button>
           </div>

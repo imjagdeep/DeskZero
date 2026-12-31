@@ -10,6 +10,7 @@ import logo from "../assets/logo.png";
 import { api, errorText } from "../lib/api";
 import { parentDir } from "../lib/format";
 import type { SearchEntry } from "../lib/types";
+import { isMac } from "../shell/menu";
 import { AppGridIcon, FileIcon, FolderIcon } from "./Icons";
 
 /** C:\Users\me\Documents → ~\Documents (and /Users/me, /home/me). */
@@ -24,6 +25,8 @@ const KIND_LABEL: Record<SearchEntry["kind"], string> = { app: "Application", fo
 // System icons by path, kept for the whole session (the backend caches too).
 const iconCache = new Map<string, string>();
 
+const win = getCurrentWindow();
+
 export function Spotlight() {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchEntry[]>([]);
@@ -33,11 +36,19 @@ export function Spotlight() {
   const [folio, setFolio] = useState(false);
   const [, setIconTick] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const win = getCurrentWindow();
+  /** The words the results on screen belong to. */
+  const [answered, setAnswered] = useState("");
+  /** Enter pressed before the results were in: open the first one then. */
+  const early = useRef<{ reveal: boolean; folio: boolean } | null>(null);
+  const selectedRow = useRef<HTMLDivElement>(null);
 
   const hide = useCallback(() => {
     void win.hide();
-  }, [win]);
+  }, []);
+
+  useEffect(() => {
+    selectedRow.current?.scrollIntoView({ block: "nearest" });
+  }, [sel, hits]);
 
   // Focus and select on every show; hide when focus leaves.
   useEffect(() => {
@@ -72,12 +83,15 @@ export function Spotlight() {
       void unShown.then((f) => f());
       void unFocus.then((f) => f());
     };
-  }, [win]);
+  }, []);
 
   useEffect(() => {
     let live = true;
+    early.current = null;
     if (!query.trim()) {
       setHits([]);
+      setError("");
+      setAnswered("");
       return;
     }
     api
@@ -86,6 +100,11 @@ export function Spotlight() {
         if (!live) return;
         setHits(h);
         setSel(0);
+        setError("");
+        setAnswered(query);
+        const go = early.current;
+        early.current = null;
+        if (go) void open(h[0], go.reveal, go.folio && isPdf(h[0]));
         const missing = h.filter((x) => !iconCache.has(x.path)).map((x): [string, string] => [x.path, x.kind]);
         if (missing.length === 0) return;
         api
@@ -97,7 +116,11 @@ export function Spotlight() {
           // No icon is fine: the generic one stays.
           .catch(() => undefined);
       })
-      .catch((e) => live && setError(errorText(e)));
+      .catch((e) => {
+        if (!live) return;
+        setHits([]);
+        setError(errorText(e));
+      });
     return () => {
       live = false;
     };
@@ -128,6 +151,10 @@ export function Spotlight() {
       setSel((s) => Math.max(s - 1, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
+      if (query.trim() && answered !== query) {
+        early.current = { reveal: e.ctrlKey || e.metaKey, folio: e.altKey && folio };
+        return;
+      }
       const hit = hits[sel];
       void open(hit, e.ctrlKey || e.metaKey, e.altKey && folio && isPdf(hit));
     }
@@ -144,19 +171,29 @@ export function Spotlight() {
           placeholder="Search files, folders and apps…"
           spellCheck={false}
           autoComplete="off"
+          aria-label="Search files, folders and apps"
+          role="combobox"
+          aria-expanded={hits.length > 0}
+          aria-controls="spot-results"
+          aria-activedescendant={hits[sel] ? `spot-${sel}` : undefined}
           onChange={(e) => setQuery(e.target.value)}
         />
         <kbd className="spot-kbd">esc</kbd>
       </div>
-      {(hits.length > 0 || error || query.trim()) && (
-        <div className="spot-results">
+      {(hits.length > 0 || error || (query.trim() && answered === query)) && (
+        <div className="spot-results" id="spot-results" role="listbox" aria-label="Results">
           {error && <div className="spot-empty error-text">{error}</div>}
-          {!error && hits.length === 0 && <div className="spot-empty">No matches for “{query.trim()}”</div>}
+          {!error && hits.length === 0 && answered === query && <div className="spot-empty">No matches for “{query.trim()}”</div>}
           {hits.map((h, i) => (
             <div
               key={h.path}
+              ref={i === sel ? selectedRow : undefined}
+              id={`spot-${i}`}
+              role="option"
+              aria-selected={i === sel}
               className={i === sel ? "spot-row selected" : "spot-row"}
-              onMouseEnter={() => setSel(i)}
+              // Not on enter: a list scrolled by the keys would follow a resting pointer.
+              onMouseMove={() => i !== sel && setSel(i)}
               onClick={(e) => void open(h, e.ctrlKey || e.metaKey)}
             >
               {iconCache.has(h.path) ? (
@@ -175,7 +212,7 @@ export function Spotlight() {
               {i === sel && folio && isPdf(h) && (
                 <button
                   className="spot-action"
-                  title="Alt+Enter"
+                  title={isMac ? "⌥Enter" : "Alt+Enter"}
                   onClick={(e) => {
                     e.stopPropagation();
                     void open(h, false, true);
@@ -184,7 +221,7 @@ export function Spotlight() {
                   Open in DeskFolio
                 </button>
               )}
-              {i === sel && <span className="spot-hint">{h.kind === "app" ? "Open" : "Open  ·  Ctrl+Enter show"}</span>}
+              {i === sel && <span className="spot-hint">{h.kind === "app" ? "Open" : `Open  ·  ${isMac ? "⌘" : "Ctrl+"}Enter show`}</span>}
             </div>
           ))}
         </div>

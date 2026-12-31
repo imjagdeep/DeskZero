@@ -174,6 +174,21 @@ button.bz-icon:hover:not(:disabled) { background: var(--hover); filter: none; co
 }
 
 /* ---------- list view ---------- */
+.bz-head {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 130px 170px 80px;
+  gap: 10px;
+  padding: 0 10px;
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+  background: var(--window);
+  border-bottom: 0.5px solid var(--sep);
+}
+.bz-head button { height: 26px; padding: 0; background: none; box-shadow: none; color: var(--text-2); font-size: 12px; font-weight: 500; text-align: left; white-space: nowrap; }
+.bz-head button:hover, .bz-head button.active { background: none; filter: none; color: var(--text); }
+.bz-head button.active { font-weight: 650; }
+.bz-head button.bz-head-size { text-align: right; }
 .bz-list { display: flex; flex-direction: column; }
 .bz-row {
   display: grid;
@@ -231,7 +246,8 @@ button.bz-icon:hover:not(:disabled) { background: var(--hover); filter: none; co
 @media (max-width: 760px) {
   .bz-filter { width: 140px; }
   .bz-row { grid-template-columns: 24px minmax(0, 1fr) 80px; }
-  .bz-row-kind, .bz-row-date { display: none; }
+  .bz-head { grid-template-columns: 24px minmax(0, 1fr) 80px; }
+  .bz-row-kind, .bz-row-date, .bz-head .bz-head-kind, .bz-head .bz-head-date { display: none; }
 }
 
 /* ---------- phase 2: actions, previews, menus ---------- */
@@ -269,7 +285,7 @@ input.bz-rename:not([type="checkbox"]) {
 
 
 /* ---------- 0.8: drag and drop, preview, clean up ---------- */
-.bz-tile.drop, .bz-row.drop { background: var(--bz-select); box-shadow: 0 0 0 2px var(--bz-select-ring); }
+.bz-tile.drop, .bz-row.drop, .bz-crumb button.drop { background: var(--bz-select); box-shadow: 0 0 0 2px var(--bz-select-ring); }
 .bz-drag-ghost {
   position: fixed;
   z-index: 40;
@@ -298,6 +314,8 @@ input.bz-rename:not([type="checkbox"]) {
   font-weight: 600;
 }
 .browser { position: relative; }
+/* Only shows when a folder takes a moment. */
+.bz-loading { animation: fade 0.2s ease-out 0.25s both; }
 
 .preview-card { width: min(900px, 94vw); max-height: 88vh; }
 .preview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
@@ -339,6 +357,11 @@ input.bz-rename:not([type="checkbox"]) {
 .cleanup-size { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* DeskZero's own bits (kept out of the shared theme.css) */
+.toast { border: 0.5px solid rgba(255, 255, 255, 0.16); display: flex; align-items: center; gap: 10px; border-radius: 20px; padding-right: 10px; overflow-wrap: anywhere; }
+.toast button { background: none; box-shadow: none; color: inherit; height: 24px; padding: 0 8px; flex-shrink: 0; }
+.toast button:hover { background: rgba(255, 255, 255, 0.16); filter: none; }
+.toast .toast-action { font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.toast .toast-close { padding: 0 7px; font-size: 15px; opacity: 0.75; }
 .spot-action { height: 22px; padding: 0 9px; font-size: 11px; border-radius: 7px; white-space: nowrap; background: color-mix(in srgb, var(--accent-text) 18%, transparent); color: var(--accent-text); border: 0; box-shadow: none; }
 .shortcut-list .shortcut-row { display: grid; grid-template-columns: minmax(150px, 1fr) auto auto; align-items: center; gap: 12px; min-height: 30px; }
 .shortcut-name { color: var(--text); }

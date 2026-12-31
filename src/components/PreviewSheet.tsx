@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { dateTime, humanSize } from "../lib/format";
 import type { BrowseItem } from "../lib/types";
+import { useSheet } from "./Common";
 
 const PICTURE = /\.(jpe?g|jfif|png|gif|webp|bmp|ico|tiff?|svg)$/i;
 
@@ -56,10 +57,12 @@ export function PreviewSheet({
     return () => window.removeEventListener("keydown", key, true);
   }, [i, files, path, onClose, onOpen, onPath]);
 
+  const sheet = useSheet(onClose);
+
   if (!item) return null;
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Preview of ${item.name}`} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal preview-card">
+      <div className="modal preview-card" ref={sheet}>
         <div className="preview-head">
           <div className="preview-title" title={item.path}>{item.name}</div>
           <span className="muted small">

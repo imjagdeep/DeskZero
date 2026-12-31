@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
 import { api } from "../lib/api";
-import { fileName, humanSize, relTo } from "../lib/format";
+import { fileName, humanSize, plural, relTo } from "../lib/format";
 import { closePreview, refreshStatus, toast, toastError, useConfig, usePreview } from "../lib/store";
 import type { Decision, PlannedOp } from "../lib/types";
+import { toastUndo } from "../lib/undo";
+import { useSheet } from "./Common";
 
 const isMove = (op: PlannedOp) => typeof op.status === "object" && "move" in op.status;
 
@@ -31,6 +33,8 @@ function Sheet({ plan }: { plan: PlannedOp[] }) {
   const choice = (src: string): Decision => choices[src] ?? "keep_both";
   const count = moves.length + asks.filter((a) => choice(a.src) !== "skip").length;
 
+  const sheet = useSheet(() => !busy && closePreview());
+
   async function organize() {
     setBusy(true);
     try {
@@ -38,9 +42,8 @@ function Sheet({ plan }: { plan: PlannedOp[] }) {
         ? await api.resolveDecisions(plan, asks.map((a) => [a.src, choice(a.src)] as [string, Decision]))
         : plan;
       const r = await api.executePlan(final);
-      const parts = [`${r.moved} file${r.moved === 1 ? "" : "s"} organized`];
-      if (r.failed.length) parts.push(`${r.failed.length} failed`);
-      toast(parts.join(", "), r.failed.length > 0);
+      if (r.moved) void toastUndo(`${plural(r.moved, "file")} organized`);
+      else if (!r.failed.length) toast("Nothing was moved");
       for (const f of r.failed.slice(0, 3)) toast(`${fileName(f.path)}: ${f.error}`, true);
       void refreshStatus();
       closePreview();
@@ -51,8 +54,8 @@ function Sheet({ plan }: { plan: PlannedOp[] }) {
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Organize files">
+      <div className="modal" ref={sheet}>
         <h2>{count ? `Organize ${count} file${count === 1 ? "" : "s"}?` : "Nothing to organize"}</h2>
         <div className="preview-list">
           {moves.map((op) => (
@@ -102,7 +105,7 @@ function Sheet({ plan }: { plan: PlannedOp[] }) {
         )}
         <div className="modal-actions">
           <button onClick={closePreview} disabled={busy}>Cancel</button>
-          <button className="primary" onClick={organize} disabled={busy || count === 0}>
+          <button className="primary" autoFocus onClick={organize} disabled={busy || count === 0}>
             {busy ? "Organizing…" : "Organize"}
           </button>
         </div>

@@ -35,6 +35,7 @@ export async function checkAndDownload(manual: boolean): Promise<string | null> 
   try {
     const u = await check({ timeout: 20_000 });
     if (!u) {
+      markChecked();
       store.set({ kind: manual ? "latest" : "idle" });
       return null;
     }
@@ -49,6 +50,7 @@ export async function checkAndDownload(manual: boolean): Promise<string | null> 
       }
     });
     pending = u;
+    markChecked();
     store.set({ kind: "ready", version: u.version, notes: u.body ?? "" });
     return u.version;
   } catch (e) {
@@ -73,13 +75,20 @@ export async function installNow() {
 const LAST_AUTO = "last-auto-update-check";
 const DAY_MS = 24 * 3600 * 1000;
 
-/** True when the daily automatic check is due (and records it). */
+/** Remember a check that worked; a failed one (offline) is tried again. */
+function markChecked() {
+  try {
+    localStorage.setItem(LAST_AUTO, String(Date.now()));
+  } catch {
+    // Storage unavailable: it only means checking again a little sooner.
+  }
+}
+
+/** True when the daily automatic check is due. */
 export function dailyCheckDue(): boolean {
   try {
     const last = Number(localStorage.getItem(LAST_AUTO) ?? 0);
-    if (Date.now() - last < DAY_MS) return false;
-    localStorage.setItem(LAST_AUTO, String(Date.now()));
-    return true;
+    return Date.now() - last >= DAY_MS;
   } catch {
     // Storage unavailable: check anyway, it is only one request.
     return true;

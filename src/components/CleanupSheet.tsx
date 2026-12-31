@@ -8,6 +8,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { fileName, humanSize } from "../lib/format";
 import type { CleanGroup } from "../lib/types";
+import { useSheet } from "./Common";
 
 export function CleanupSheet({
   dir,
@@ -43,11 +44,7 @@ export function CleanupSheet({
     };
   }, [dir, subFolders, unusedDays]);
 
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && (e.preventDefault(), onClose());
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [onClose]);
+  const sheet = useSheet(onClose);
 
   const sizes = useMemo(() => new Map((groups ?? []).flatMap((g) => g.items.map((i) => [i.path, i.size_bytes] as const))), [groups]);
   const bytes = [...ticked].reduce((n, p) => n + (sizes.get(p) ?? 0), 0);
@@ -63,7 +60,7 @@ export function CleanupSheet({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Clean up this folder" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal cleanup-card">
+      <div className="modal cleanup-card" ref={sheet}>
         <h2>Clean up {fileName(dir.replace(/[\\/]+$/, "")) || dir}</h2>
         <div className="cleanup-options">
           <label className="check">

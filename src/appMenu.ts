@@ -2,16 +2,16 @@
 
 import { exit } from "@tauri-apps/plugin-process";
 import { useEffect, useMemo, useState } from "react";
-import { pickFolder } from "./components/Common";
 import { PAGES, type Page } from "./components/Sidebar";
 import { api, type LabTool } from "./lib/api";
-import { openPreview, refreshConfig, refreshStatus, toast, toastError, useConfig, useStatus } from "./lib/store";
+import { openPreview, refreshStatus, toastError, updateSettings, useConfig, useStatus } from "./lib/store";
 import type { Theme } from "./lib/types";
 import { canUndo, undoLast } from "./lib/undo";
 import { checkAndDownload } from "./lib/updates";
 import { focusBrowserSearch } from "./pages/Browse";
 import { showOrganizerTab } from "./pages/Organizer";
 import { exportRulesFile, importRulesFile } from "./pages/Rules";
+import { addWatchFolder } from "./pages/WatchFolders";
 import type { MenuDef } from "./shell/menu";
 import type { MenuIcon } from "./shell/menuIcons";
 import {
@@ -43,11 +43,7 @@ export function useAppMenus(go: (p: Page) => void): MenuDef[] {
     const settings = cfg?.settings;
     const root = settings?.organize_root ?? null;
     const paused = !!status?.paused;
-    const setTheme = async (theme: Theme) => {
-      if (!settings) return;
-      await api.saveSettings({ ...settings, theme });
-      await refreshConfig();
-    };
+    const setTheme = (theme: Theme) => updateSettings(() => ({ theme }));
     const themeItem = (t: Theme, label: string) => ({
       id: `theme-${t}`,
       label,
@@ -73,14 +69,9 @@ export function useAppMenus(go: (p: Page) => void): MenuDef[] {
           label: "Add a watch folder…",
           enabled: () => !!settings,
           run: async () => {
-            const p = await pickFolder("Watch a folder");
-            if (!p || !settings) return;
-            if (settings.watch_folders.some((w) => w.path === p)) return toast("That folder is already watched");
-            await api.saveSettings({ ...settings, watch_folders: [...settings.watch_folders, { path: p, enabled: true }] });
-            await refreshConfig();
             showOrganizerTab("watch");
             go("home");
-            toast("Watching it now");
+            await addWatchFolder(settings?.watch_folders ?? []);
           },
         },
         { id: "open-root", icon: "open", label: "Open your DeskZero folder", enabled: () => !!root, run: () => api.openFolder(root ?? "") },

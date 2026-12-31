@@ -3,9 +3,10 @@ import { useCallback, useEffect, useState } from "react";
 import { PageHeader, pickFolder } from "../components/Common";
 import { AlertIcon, CheckCircleIcon, ClockIcon, DropIcon, PauseIcon, PlayIcon } from "../components/Icons";
 import { api } from "../lib/api";
-import { fileName, humanSize } from "../lib/format";
-import { openPreview, refreshConfig, refreshStatus, toast, toastError, useConfig, useStatus } from "../lib/store";
+import { fileName, humanSize, plural } from "../lib/format";
+import { openPreview, refreshStatus, toast, toastError, updateSettings, useConfig, useStatus } from "../lib/store";
 import type { Attention, FolderUsage } from "../lib/types";
+import { toastUndo } from "../lib/undo";
 
 export function Home() {
   const cfg = useConfig();
@@ -42,9 +43,13 @@ export function Home() {
         setDragging(false);
         try {
           const planned = await api.planPaths(p.paths);
-          if (cfg?.settings.auto_organize) {
+          // A name that already exists still needs an answer first.
+          if (cfg?.settings.auto_organize && !planned.some((op) => op.status === "needs_decision")) {
             const r = await api.executePlan(planned);
-            toast(`${r.moved} file(s) organized${r.failed.length ? `, ${r.failed.length} failed` : ""}`, r.failed.length > 0);
+            if (r.moved) void toastUndo(`${plural(r.moved, "file")} organized`);
+            else if (!r.failed.length) toast("Nothing to organize there");
+            for (const f of r.failed.slice(0, 3)) toast(`${fileName(f.path)}: ${f.error}`, true);
+            void refreshStatus();
           } else {
             openPreview(planned);
           }
@@ -125,8 +130,8 @@ export function Home() {
               Clear list
             </button>
           </div>
-          {attention.slice(-50).reverse().map((a) => (
-            <div className="list-row" key={a.path}>
+          {attention.slice(-50).reverse().map((a, i) => (
+            <div className="list-row" key={`${a.path}#${i}`}>
               <span title={a.path}>{fileName(a.path)}</span>
               <span className="muted">{a.reason}</span>
             </div>
@@ -167,9 +172,7 @@ function StorageCard({ usage }: { usage: FolderUsage[] }) {
 function FirstRun({ suggested }: { suggested: string | null }) {
   async function use(path: string) {
     try {
-      const cfg = await api.getConfig();
-      await api.saveSettings({ ...cfg.settings, organize_root: path });
-      await refreshConfig();
+      await updateSettings(() => ({ organize_root: path }));
       await refreshStatus();
       toast("DeskZero ready");
     } catch (e) {

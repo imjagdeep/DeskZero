@@ -66,13 +66,24 @@ const OP_LABEL: Record<Condition["op"], string> = {
   gte: "≥",
 };
 
+const DATE_OP: Partial<Record<Condition["op"], string>> = { gt: "after", lt: "before", is: "on" };
+
+/** Today as yyyy-mm-dd on this computer's calendar (not UTC). */
+export function localDay(d = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+export const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
 export function conditionText(c: Condition): string {
   const v = Array.isArray(c.value)
     ? c.value.join(", ")
     : c.field === "type" && typeof c.value === "string"
       ? categoryLabel(c.value as Category)
       : String(c.value);
-  return `${FIELD_LABEL[c.field]} ${OP_LABEL[c.op]} ${c.field === "filename" ? `"${v}"` : v}`;
+  const op = ((c.field === "created" || c.field === "modified") && DATE_OP[c.op]) || OP_LABEL[c.op];
+  return `${FIELD_LABEL[c.field]} ${op} ${c.field === "filename" ? `"${v}"` : v}`;
 }
 
 export function destinationText(d: Destination): string {
