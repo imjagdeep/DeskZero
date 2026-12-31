@@ -100,7 +100,7 @@ type SortKey = (typeof SORTS)[number];
 const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 function sortItems(list: BrowseItem[], key: SortKey, down: boolean, sizes: Record<string, number>): BrowseItem[] {
-  const size = (i: BrowseItem) => (i.is_dir ? (sizes[i.path] ?? 0) : i.size_bytes);
+  const size = (i: BrowseItem) => (i.is_dir || i.is_package ? (sizes[i.path] ?? 0) : i.size_bytes);
   const by = (a: BrowseItem, b: BrowseItem) =>
     key === "size"
       ? size(a) - size(b)
@@ -250,7 +250,7 @@ export function Browse({
       .then((list) => {
         if (!live) return;
         setLoaded({ path: loc.path, list });
-        const dirs = list.filter((i) => i.is_dir).map((i) => i.path);
+        const dirs = list.filter((i) => i.is_dir || i.is_package).map((i) => i.path);
         if (dirs.length && settings.folder_sizes) {
           api
             .folderSizes(dirs)
@@ -829,7 +829,7 @@ export function Browse({
   }));
   const itemProps = (e: Entry) => ({
     entry: e,
-    size: e.type === "folder" ? sizes[e.item.path] : undefined,
+    size: e.type === "kind" ? undefined : sizes[e.item.path],
     icon: e.type === "file" ? icons[e.item.path] : undefined,
     thumb: e.type === "file" ? thumbs[e.item.path] : undefined,
     selected: selected.has(entryId(e)),
@@ -1082,7 +1082,8 @@ function describe(e: Entry, size: number | undefined): { name: string; count: st
       title: `${n} ${k.label.toLowerCase()} in this folder`,
     };
   }
-  return { name: e.item.name, count: "", bytes: humanSize(e.item.size_bytes), title: `${e.item.name}\n${dateTime(e.item.modified)}` };
+  const bytes = e.item.is_package ? size : e.item.size_bytes;
+  return { name: e.item.name, count: "", bytes: bytes == null ? "" : humanSize(bytes), title: `${e.item.name}\n${dateTime(e.item.modified)}` };
 }
 
 interface ItemProps {

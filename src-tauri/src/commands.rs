@@ -1,13 +1,15 @@
 //! Tauri commands: thin adapters over sf-engine. Anything that walks the
-//! disk runs on a blocking thread so the window never freezes.
+//! disk or needs the app state runs on a blocking thread: a big organize
+//! holds that lock for a while, and the window must not freeze meanwhile.
 
 use crate::organizer::{self, RunSummary, Status};
-use crate::state::{AppState, Attention};
+use crate::state::{AppState, Attention, Inner};
 use serde::Serialize;
+use sf_engine::history::FailedItem;
 use sf_engine::types::{PlanMode, PlannedOp, Rule, Settings};
 use sf_engine::{HistoryEntry, HistoryKind};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -22,6 +24,20 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| format!("background task failed: {e}"))?
 }
 
+/// `blocking` for work on the app state.
+async fn with_state<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut Inner) -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    let app = app.clone();
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let mut g = state.lock();
+        f(&mut g)
+    })
+    .await
+}
+
 // ---------- config ----------
 
 #[derive(Serialize)]
@@ -33,27 +49,31 @@ pub struct ConfigDto {
 }
 
 #[tauri::command]
-pub fn get_config(app: AppHandle, state: State<'_, AppState>) -> ConfigDto {
-    let g = state.lock();
-    ConfigDto {
-        settings: g.cfg.settings.clone(),
-        rules: g.cfg.rules.clone(),
-        data_dir: g.cfg.data_dir.clone(),
-        suggested_organize_root: app.path().home_dir().ok().map(|h| h.join("DeskZero")),
-    }
+pub async fn get_config(app: AppHandle) -> CmdResult<ConfigDto> {
+    let suggested_organize_root = app.path().home_dir().ok().map(|h| h.join("DeskZero"));
+    with_state(&app, move |g| {
+        Ok(ConfigDto {
+            settings: g.cfg.settings.clone(),
+            rules: g.cfg.rules.clone(),
+            data_dir: g.cfg.data_dir.clone(),
+            suggested_organize_root,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> CmdResult<()> {
+pub async fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<()> {
+    blocking(move || apply_settings(&app, settings)).await
+}
+
+fn apply_settings(app: &AppHandle, settings: Settings) -> CmdResult<()> {
+    let state = app.state::<AppState>();
     validate_settings(&settings)?;
     if let Some(sf) = &settings.organize_root {
         std::fs::create_dir_all(sf).map_err(|e| format!("cannot create {}: {e}", sf.display()))?;
     }
-    apply_autostart(&app, settings.start_with_system)?;
+    apply_autostart(app, settings.start_with_system)?;
     let (menu_was, roots_were, keys_were) = {
         let g = state.lock();
         (
@@ -65,7 +85,7 @@ pub fn save_settings(
             ),
         )
     };
-    apply_shortcuts(&app, &keys_were, &settings)?;
+    apply_shortcuts(app, &keys_were, &settings)?;
     if menu_was != settings.context_menu {
         crate::shell::set_context_menu(settings.context_menu)?;
     }
@@ -78,9 +98,9 @@ pub fn save_settings(
             .map_err(|e| format!("could not save settings: {e}"))?;
         organizer::scan_organize_root(&mut g);
     }
-    organizer::restart_watcher(&app);
+    organizer::restart_watcher(app);
     if roots_changed {
-        crate::finder::rebuild(&app);
+        crate::finder::rebuild(app);
     }
     let _ = app.emit("pending-changed", ());
     Ok(())
@@ -184,7 +204,7 @@ fn validate_rule(r: &Rule) -> CmdResult<()> {
 }
 
 #[tauri::command]
-pub fn save_rules(app: AppHandle, state: State<'_, AppState>, rules: Vec<Rule>) -> CmdResult<()> {
+pub async fn save_rules(app: AppHandle, rules: Vec<Rule>) -> CmdResult<()> {
     let mut seen = HashSet::new();
     for r in &rules {
         validate_rule(r)?;
@@ -192,12 +212,13 @@ pub fn save_rules(app: AppHandle, state: State<'_, AppState>, rules: Vec<Rule>) 
             return Err(format!("duplicate rule id {}", r.id));
         }
     }
-    let mut g = state.lock();
-    g.cfg.rules = rules;
-    g.cfg
-        .save_rules()
-        .map_err(|e| format!("could not save rules: {e}"))?;
-    drop(g);
+    with_state(&app, move |g| {
+        g.cfg.rules = rules;
+        g.cfg
+            .save_rules()
+            .map_err(|e| format!("could not save rules: {e}"))
+    })
+    .await?;
     let _ = app.emit("pending-changed", ());
     Ok(())
 }
@@ -205,34 +226,36 @@ pub fn save_rules(app: AppHandle, state: State<'_, AppState>, rules: Vec<Rule>) 
 // ---------- organize ----------
 
 #[tauri::command]
-pub fn get_status(state: State<'_, AppState>) -> Status {
-    organizer::status(&state.lock())
+pub async fn get_status(app: AppHandle) -> CmdResult<Status> {
+    with_state(&app, |g| Ok(organizer::status(g))).await
 }
 
 /// Plan dropped paths (from anywhere) into your DeskZero. No moves.
 #[tauri::command]
-pub fn plan_paths(state: State<'_, AppState>, paths: Vec<PathBuf>) -> CmdResult<Vec<PlannedOp>> {
-    let g = state.lock();
-    if g.cfg.settings.organize_root.is_none() {
-        return Err("choose a DeskZero in Settings first".into());
-    }
-    Ok(sf_engine::plan_inputs(
-        &paths,
-        &g.cfg.rules,
-        &g.cfg.settings,
-        PlanMode::OrganizeRoot,
-    ))
+pub async fn plan_paths(app: AppHandle, paths: Vec<PathBuf>) -> CmdResult<Vec<PlannedOp>> {
+    with_state(&app, move |g| {
+        if g.cfg.settings.organize_root.is_none() {
+            return Err("choose a DeskZero in Settings first".into());
+        }
+        Ok(sf_engine::plan_inputs(
+            &paths,
+            &g.cfg.rules,
+            &g.cfg.settings,
+            PlanMode::OrganizeRoot,
+        ))
+    })
+    .await
 }
 
 /// Preview every loose file already in a watch folder. No moves.
 #[tauri::command]
-pub fn plan_watch_folder(state: State<'_, AppState>, path: PathBuf) -> CmdResult<Vec<PlannedOp>> {
-    organizer::plan_watch_folder(&state.lock(), &path)
+pub async fn plan_watch_folder(app: AppHandle, path: PathBuf) -> CmdResult<Vec<PlannedOp>> {
+    with_state(&app, move |g| organizer::plan_watch_folder(g, &path)).await
 }
 
 #[tauri::command]
-pub fn pending_plan(state: State<'_, AppState>) -> Vec<PlannedOp> {
-    organizer::pending_plan(&mut state.lock())
+pub async fn pending_plan(app: AppHandle) -> CmdResult<Vec<PlannedOp>> {
+    with_state(&app, |g| Ok(organizer::pending_plan(g))).await
 }
 
 /// Execute exactly the plan the user previewed.
@@ -252,27 +275,37 @@ pub async fn execute_plan(app: AppHandle, plan: Vec<PlannedOp>) -> CmdResult<Run
 }
 
 #[tauri::command]
-pub fn set_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) -> CmdResult<()> {
+pub async fn set_paused(app: AppHandle, paused: bool) -> CmdResult<()> {
+    blocking(move || apply_paused(&app, |_| paused)).await
+}
+
+/// Pause or resume; `next` gets whether it's paused now.
+pub fn apply_paused(app: &AppHandle, next: impl FnOnce(bool) -> bool) -> CmdResult<()> {
     {
+        let state = app.state::<AppState>();
         let mut g = state.lock();
-        g.cfg.settings.paused = paused;
+        g.cfg.settings.paused = next(g.cfg.settings.paused);
         g.cfg
             .save_settings()
             .map_err(|e| format!("could not save settings: {e}"))?;
     }
-    organizer::restart_watcher(&app);
+    organizer::restart_watcher(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn get_attention(state: State<'_, AppState>) -> Vec<Attention> {
-    state.lock().attention.clone()
+pub async fn get_attention(app: AppHandle) -> CmdResult<Vec<Attention>> {
+    with_state(&app, |g| Ok(g.attention.clone())).await
 }
 
 #[tauri::command]
-pub fn clear_attention(app: AppHandle, state: State<'_, AppState>) {
-    state.lock().attention.clear();
-    organizer::emit_status(&app);
+pub async fn clear_attention(app: AppHandle) -> CmdResult<()> {
+    blocking(move || {
+        app.state::<AppState>().lock().attention.clear();
+        organizer::emit_status(&app);
+        Ok(())
+    })
+    .await
 }
 
 // ---------- history ----------
@@ -281,30 +314,22 @@ pub fn clear_attention(app: AppHandle, state: State<'_, AppState>) {
 pub struct HistoryDto {
     #[serde(flatten)]
     entry: HistoryEntry,
-    /// A move batch whose items were all moved back by a later undo.
+    /// Everything in it was put back by a later undo.
     undone: bool,
 }
 
 #[tauri::command]
-pub fn get_history(state: State<'_, AppState>) -> Vec<HistoryDto> {
-    let entries = sf_engine::history::read(&state.lock().cfg.history_path());
-    // Undo entries record items reversed (dst → src).
-    let undone_pairs: HashSet<(PathBuf, PathBuf)> = entries
-        .iter()
-        .filter(|e| e.kind == HistoryKind::Undo)
-        .flat_map(|e| e.items.iter().map(|i| (i.dst.clone(), i.src.clone())))
-        .collect();
-    entries
-        .into_iter()
-        .map(|e| {
-            let undone = e.kind == HistoryKind::Move
-                && !e.items.is_empty()
-                && e.items
-                    .iter()
-                    .all(|i| undone_pairs.contains(&(i.src.clone(), i.dst.clone())));
-            HistoryDto { entry: e, undone }
-        })
-        .collect()
+pub async fn get_history(app: AppHandle) -> CmdResult<Vec<HistoryDto>> {
+    with_state(&app, |g| {
+        let entries = sf_engine::history::read(&g.cfg.history_path());
+        let undone = sf_engine::history::undone(&entries);
+        Ok(entries
+            .into_iter()
+            .zip(undone)
+            .map(|(entry, undone)| HistoryDto { entry, undone })
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -329,22 +354,36 @@ pub async fn undo_batch(app: AppHandle, id: String) -> CmdResult<RunSummary> {
             HistoryKind::Move => sf_engine::mover::undo(&entry, &hist, &mut counter),
             HistoryKind::Created | HistoryKind::Trashed => {
                 let paths: Vec<PathBuf> = entry.items.iter().map(|i| i.src.clone()).collect();
+                let mut items = entry.items.clone();
+                let mut failed = Vec::new();
                 if entry.kind == HistoryKind::Created {
                     // What the browser made goes to the Trash, so even this
                     // undo can be taken back.
                     let still: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
                     sf_engine::fileops::trash(&still)?;
                 } else {
-                    sf_engine::fileops::restore_from_trash(&paths)?;
+                    let back = sf_engine::fileops::restore_from_trash(&paths)?;
+                    if back.is_empty() {
+                        return Err("it's no longer in the Trash".into());
+                    }
+                    items.retain(|i| back.contains(&i.src));
+                    failed = paths
+                        .into_iter()
+                        .filter(|p| !back.contains(p))
+                        .map(|src| FailedItem {
+                            src,
+                            error: "no longer in the Trash".into(),
+                        })
+                        .collect();
                 }
                 counter += 1;
                 let undo = HistoryEntry {
                     id: sf_engine::history::new_op_id(counter),
                     ts: chrono::Utc::now(),
                     kind: HistoryKind::Undo,
-                    items: entry.items.clone(),
+                    items,
                     quarantined: Vec::new(),
-                    failed: Vec::new(),
+                    failed,
                     label: None,
                 };
                 sf_engine::history::append(&hist, &undo).map(|()| undo)
@@ -376,9 +415,8 @@ pub async fn undo_batch(app: AppHandle, id: String) -> CmdResult<RunSummary> {
 /// it: a single rename (`move`), new folders or copies (`created`), or
 /// items moved to the Trash (`trashed`).
 #[tauri::command]
-pub fn record_action(
+pub async fn record_action(
     app: AppHandle,
-    state: State<'_, AppState>,
     kind: HistoryKind,
     label: String,
     items: Vec<sf_engine::history::HistoryItem>,
@@ -386,20 +424,21 @@ pub fn record_action(
     if kind == HistoryKind::Undo || items.is_empty() {
         return Err("nothing to record".into());
     }
-    let mut g = state.lock();
-    g.counter += 1;
-    let entry = HistoryEntry {
-        id: sf_engine::history::new_op_id(g.counter),
-        ts: chrono::Utc::now(),
-        kind,
-        items,
-        quarantined: Vec::new(),
-        failed: Vec::new(),
-        label: Some(label),
-    };
-    sf_engine::history::append(&g.cfg.history_path(), &entry)
-        .map_err(|e| format!("couldn't record it in History: {e}"))?;
-    drop(g);
+    with_state(&app, move |g| {
+        g.counter += 1;
+        let entry = HistoryEntry {
+            id: sf_engine::history::new_op_id(g.counter),
+            ts: chrono::Utc::now(),
+            kind,
+            items,
+            quarantined: Vec::new(),
+            failed: Vec::new(),
+            label: Some(label),
+        };
+        sf_engine::history::append(&g.cfg.history_path(), &entry)
+            .map_err(|e| format!("couldn't record it in History: {e}"))
+    })
+    .await?;
     let _ = app.emit("history-changed", ());
     Ok(())
 }
@@ -618,8 +657,8 @@ fn rules_export_version() -> u32 {
 }
 
 #[tauri::command]
-pub fn export_rules(state: State<'_, AppState>, path: PathBuf) -> CmdResult<usize> {
-    let rules = state.lock().cfg.rules.clone();
+pub async fn export_rules(app: AppHandle, path: PathBuf) -> CmdResult<usize> {
+    let rules = with_state(&app, |g| Ok(g.cfg.rules.clone())).await?;
     let n = rules.len();
     sf_engine::config::write_atomic(&path, &RulesExport { version: 1, rules })
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
@@ -629,27 +668,29 @@ pub fn export_rules(state: State<'_, AppState>, path: PathBuf) -> CmdResult<usiz
 /// Import a rules.json. `replace` swaps the whole list; otherwise the
 /// imported rules are appended (ids that already exist get a new one).
 #[tauri::command]
-pub fn import_rules(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: PathBuf,
-    replace: bool,
-) -> CmdResult<usize> {
+pub async fn import_rules(app: AppHandle, path: PathBuf, replace: bool) -> CmdResult<usize> {
+    let n = with_state(&app, move |g| merge_rules(g, &path, replace)).await?;
+    let _ = app.emit("pending-changed", ());
+    Ok(n)
+}
+
+fn merge_rules(g: &mut Inner, path: &Path, replace: bool) -> CmdResult<usize> {
     let meta =
-        std::fs::metadata(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if meta.len() > 2_000_000 {
         return Err("that file is too big to be a rules file".into());
     }
-    let text = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let parsed: RulesExport =
-        serde_json::from_str(&text).map_err(|e| format!("not a DeskZero rules file: {e}"))?;
+        // Notepad puts a byte-order mark in front.
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("not a DeskZero rules file: {e}"))?;
     let mut incoming = parsed.rules;
     for r in &incoming {
         validate_rule(r)?;
     }
     let n = incoming.len();
-    let mut g = state.lock();
     let mut rules = if replace {
         Vec::new()
     } else {
@@ -668,8 +709,6 @@ pub fn import_rules(
     g.cfg
         .save_rules()
         .map_err(|e| format!("could not save rules: {e}"))?;
-    drop(g);
-    let _ = app.emit("pending-changed", ());
     Ok(n)
 }
 
@@ -712,13 +751,18 @@ pub fn resolve_decisions(
             .find(|(src, _)| *src == op.src)
             .map(|(_, d)| d);
         match choice {
-            Some(Decision::Replace) => op.status = PlanStatus::Move { replace: true },
+            // Only what was there before is replaced, never a file that this
+            // same batch brings in under that name.
+            Some(Decision::Replace) if !claimed.contains(&op.dst) => {
+                claimed.push(op.dst.clone());
+                op.status = PlanStatus::Move { replace: true };
+            }
             Some(Decision::Skip) | None => {
                 op.status = PlanStatus::Skip {
                     reason: "skipped by you".into(),
                 }
             }
-            Some(Decision::KeepBoth) => {
+            Some(Decision::KeepBoth | Decision::Replace) => {
                 let free =
                     sf_engine::fsutil::free_target(&op.dst, &claimed).map_err(|e| e.to_string())?;
                 claimed.push(free.clone());
@@ -750,13 +794,7 @@ pub async fn plan_old_files(
 
 #[tauri::command]
 pub async fn storage_overview(app: AppHandle) -> CmdResult<Vec<sf_engine::tidy::FolderUsage>> {
-    let root = app
-        .state::<AppState>()
-        .lock()
-        .cfg
-        .settings
-        .organize_root
-        .clone();
+    let root = with_state(&app, |g| Ok(g.cfg.settings.organize_root.clone())).await?;
     let Some(root) = root else {
         return Ok(Vec::new());
     };
@@ -770,6 +808,7 @@ pub struct ItemDto {
     name: String,
     path: PathBuf,
     is_dir: bool,
+    is_package: bool,
     size_bytes: u64,
     modified: Option<String>,
     category: Option<sf_engine::Category>,
@@ -787,6 +826,7 @@ pub async fn list_folder(path: PathBuf, show_hidden: bool) -> CmdResult<Vec<Item
                 name: i.name,
                 path: i.path,
                 is_dir: i.is_dir,
+                is_package: i.is_package,
                 size_bytes: i.size_bytes,
                 modified: time_str(i.modified),
                 category: i.category,
@@ -838,8 +878,8 @@ pub async fn copy_items(
 }
 
 #[tauri::command]
-pub async fn trash_items(paths: Vec<PathBuf>) -> CmdResult<()> {
-    blocking(move || sf_engine::fileops::trash(&paths)).await
+pub async fn trash_items(paths: Vec<PathBuf>) -> CmdResult<sf_engine::fileops::Outcome> {
+    blocking(move || Ok(sf_engine::fileops::trash_each(&paths))).await
 }
 
 /// Picture previews already made, keyed by path, size and modified time (so
@@ -909,7 +949,7 @@ pub async fn disk_space(path: PathBuf) -> CmdResult<Option<(u64, u64)>> {
 /// Undo of "Move to Trash" (Windows and Linux; macOS says to use Finder).
 #[tauri::command]
 pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<usize> {
-    blocking(move || sf_engine::fileops::restore_from_trash(&paths)).await
+    blocking(move || sf_engine::fileops::restore_from_trash(&paths).map(|back| back.len())).await
 }
 
 /// Undo of "New folder": only while it's still empty.
@@ -1055,8 +1095,8 @@ pub fn platform() -> &'static str {
 
 /// Paths passed with `--organize` before the window was ready.
 #[tauri::command]
-pub fn take_startup_paths(state: State<'_, AppState>) -> Vec<PathBuf> {
-    std::mem::take(&mut state.lock().startup_paths)
+pub async fn take_startup_paths(app: AppHandle) -> CmdResult<Vec<PathBuf>> {
+    with_state(&app, |g| Ok(std::mem::take(&mut g.startup_paths))).await
 }
 
 #[tauri::command]
@@ -1121,5 +1161,33 @@ pub fn notify_update(app: AppHandle, version: String) {
         .show()
     {
         tracing::warn!("notification failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sf_engine::types::PlanStatus;
+
+    #[test]
+    fn replacing_twice_under_one_name_keeps_both_new_files() {
+        let tmp = std::env::temp_dir().join("deskzero-no-such-folder");
+        let ask = |dir: &str| PlannedOp {
+            src: tmp.join(dir).join("a.pdf"),
+            dst: tmp.join("Documents").join("a.pdf"),
+            status: PlanStatus::NeedsDecision,
+            rule_id: None,
+            rule_name: None,
+            size_bytes: 1,
+        };
+        let plan = vec![ask("one"), ask("two")];
+        let choices = plan
+            .iter()
+            .map(|o| (o.src.clone(), Decision::Replace))
+            .collect();
+        let done = resolve_decisions(plan, choices).unwrap();
+        assert_eq!(done[0].status, PlanStatus::Move { replace: true });
+        assert_eq!(done[1].status, PlanStatus::Move { replace: false });
+        assert!(done[1].dst.ends_with("a (1).pdf"));
     }
 }

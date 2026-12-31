@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -106,6 +107,32 @@ pub fn read(path: &Path) -> Vec<HistoryEntry> {
     out
 }
 
+/// For each of `entries` (newest first, as `read` returns them): was it
+/// undone afterwards? Only a *later* undo counts, so organizing the same
+/// file again after an undo can be undone again.
+pub fn undone(entries: &[HistoryEntry]) -> Vec<bool> {
+    // What later undos put back and no newer entry has used up yet. An undo
+    // records its items the other way round.
+    let mut back: HashSet<(&Path, &Path)> = HashSet::new();
+    entries
+        .iter()
+        .map(|e| {
+            if e.kind == HistoryKind::Undo {
+                back.extend(e.items.iter().map(|i| (i.dst.as_path(), i.src.as_path())));
+                return false;
+            }
+            let pairs = || e.items.iter().map(|i| (i.src.as_path(), i.dst.as_path()));
+            let all = !e.items.is_empty() && pairs().all(|p| back.contains(&p));
+            if all {
+                for p in pairs() {
+                    back.remove(&p);
+                }
+            }
+            all
+        })
+        .collect()
+}
+
 /// Drop entries older than `keep_days` and rewrite compactly. Also compacts
 /// when the file exceeds MAX_HISTORY_BYTES regardless of age.
 pub fn compact(path: &Path, keep_days: u32) -> io::Result<()> {
@@ -116,7 +143,10 @@ pub fn compact(path: &Path, keep_days: u32) -> io::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let cutoff = Utc::now() - chrono::Duration::days(keep_days as i64);
+    // A very large number of days means "keep everything".
+    let cutoff = Utc::now()
+        .checked_sub_signed(chrono::Duration::days(i64::from(keep_days)))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
     let needs_age_cut = entries.last().map(|e| e.ts < cutoff).unwrap_or(false);
     if md.len() <= MAX_HISTORY_BYTES && !needs_age_cut {
         return Ok(());
@@ -215,5 +245,50 @@ mod tests {
         let before = fs::metadata(&p).unwrap().len();
         compact(&p, 90).unwrap();
         assert_eq!(fs::metadata(&p).unwrap().len(), before);
+    }
+
+    #[test]
+    fn compact_survives_a_huge_number_of_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("history.jsonl");
+        append(&p, &entry("fresh", Utc::now())).unwrap();
+        compact(&p, u32::MAX).unwrap();
+        assert_eq!(read(&p).len(), 1);
+    }
+
+    fn undo_of(e: &HistoryEntry) -> HistoryEntry {
+        HistoryEntry {
+            id: format!("undo-{}", e.id),
+            kind: HistoryKind::Undo,
+            items: e
+                .items
+                .iter()
+                .map(|i| HistoryItem {
+                    src: i.dst.clone(),
+                    dst: i.src.clone(),
+                })
+                .collect(),
+            ..e.clone()
+        }
+    }
+
+    #[test]
+    fn only_a_later_undo_counts() {
+        let first = entry("x", Utc::now());
+        let again = first.clone();
+        // Newest first: moved, undone, moved again.
+        let list = [again.clone(), undo_of(&first), first.clone()];
+        assert_eq!(undone(&list), [false, false, true]);
+        // …and undone again.
+        let list = [undo_of(&again), again, undo_of(&first), first];
+        assert_eq!(undone(&list), [false, true, false, true]);
+    }
+
+    #[test]
+    fn new_folders_and_deletes_can_be_undone_once() {
+        let mut made = entry("m", Utc::now());
+        made.kind = HistoryKind::Created;
+        made.items[0].dst = made.items[0].src.clone();
+        assert_eq!(undone(&[undo_of(&made), made]), [false, true]);
     }
 }

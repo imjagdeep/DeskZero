@@ -341,17 +341,21 @@ pub fn plan_watch_folder(g: &Inner, folder: &Path) -> Result<Vec<PlannedOp>, Str
 pub fn pending_plan(g: &mut Inner) -> Vec<PlannedOp> {
     g.pending_super.retain(|p| p.exists());
     g.pending_watch.retain(|p| p.exists());
-    let mut plan = sf_engine::plan_inputs(
+    // One batch for the mover, so the two parts must not share a target.
+    let mut claimed = std::collections::HashSet::new();
+    let mut plan = sf_engine::plan::plan_inputs_after(
         &g.pending_super,
         &g.cfg.rules,
         &g.cfg.settings,
         PlanMode::OrganizeRoot,
+        &mut claimed,
     );
-    plan.extend(sf_engine::plan_inputs(
+    plan.extend(sf_engine::plan::plan_inputs_after(
         &g.pending_watch,
         &g.cfg.rules,
         &g.cfg.settings,
         PlanMode::WatchFolder,
+        &mut claimed,
     ));
     plan
 }

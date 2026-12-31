@@ -46,10 +46,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("organize-now", ());
             }
             "pause" => {
-                let paused = app.state::<AppState>().lock().cfg.settings.paused;
-                if let Err(e) = crate::commands::set_paused(app.clone(), app.state(), !paused) {
-                    tracing::warn!("pause toggle failed: {e}");
-                }
+                // Not on the main thread: an organize may be running.
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::commands::apply_paused(&app, |paused| !paused) {
+                        tracing::warn!("pause toggle failed: {e}");
+                    }
+                });
             }
             "open_sf" => {
                 let sf = app
@@ -141,7 +144,8 @@ pub fn refresh(app: &AppHandle, s: &Status) {
     } else if s.watching.is_empty() {
         "Not watching any folder".to_string()
     } else {
-        format!("● Watching {} folder(s)", s.watching.len())
+        let n = s.watching.len();
+        format!("● Watching {n} folder{}", if n == 1 { "" } else { "s" })
     };
     let _ = items.status.set_text(text);
     let _ = items

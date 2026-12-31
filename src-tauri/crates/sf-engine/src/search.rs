@@ -6,7 +6,7 @@
 //!   folder:scans            path contains a folder named "scans"
 //!   size:>10mb  size:<1gb   size comparisons (decimal units)
 //!   large                   alias for size:>100mb ("large files" just works)
-//!   modified:2026-09        modified in September 2026 (prefix match)
+//!   modified:2026-09        modified in September 2026 (also 2026, 2026-09-14)
 //!   modified:>2026-09-01    modified after a date
 //!   created:<2026-01-01     created before a date
 //!
@@ -42,7 +42,8 @@ enum Term {
 enum DateCmp {
     After(chrono::NaiveDate),
     Before(chrono::NaiveDate),
-    On(chrono::NaiveDate),
+    /// "2026", "2026-09" or "2026-09-14": the date starts with it.
+    In(String),
 }
 
 /// Parse the query. Unparseable tokens are ignored rather than erroring —
@@ -183,12 +184,13 @@ pub fn search(root: &Path, query: &str) -> io::Result<Vec<SearchHit>> {
 
 fn date_matches(cmp: &DateCmp, ts: Option<std::time::SystemTime>) -> bool {
     let Some(ts) = ts else { return false };
-    let dt: chrono::DateTime<chrono::Utc> = ts.into();
+    // The date the user sees, not the one in Greenwich.
+    let dt: chrono::DateTime<chrono::Local> = ts.into();
     let date = dt.date_naive();
     match cmp {
         DateCmp::After(d) => date > *d,
         DateCmp::Before(d) => date < *d,
-        DateCmp::On(d) => date == *d,
+        DateCmp::In(start) => date.format("%Y-%m-%d").to_string().starts_with(start),
     }
 }
 
@@ -203,15 +205,17 @@ fn parse_date_cmp(s: &str) -> Option<DateCmp> {
             chrono::NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()?,
         ));
     }
-    // "2026-09" prefix matching: pad to a full date.
-    let rest = if s.len() == 7 {
-        format!("{s}-01")
-    } else {
-        s.to_string()
+    // A year or a month alone is fine: check it as that period's first day.
+    let full = match s.len() {
+        4 => format!("{s}-01-01"),
+        7 => format!("{s}-01"),
+        _ => s.to_string(),
     };
-    Some(DateCmp::On(
-        chrono::NaiveDate::parse_from_str(&rest, "%Y-%m-%d").ok()?,
-    ))
+    let day = chrono::NaiveDate::parse_from_str(&full, "%Y-%m-%d").ok()?;
+    Some(DateCmp::In(match s.len() {
+        4 | 7 => s.to_string(),
+        _ => day.to_string(),
+    }))
 }
 
 /// Helpers for size parsing, namespaced to avoid polluting the module.
@@ -323,5 +327,19 @@ mod tests {
         assert_eq!("500kb".unit_bytes(), Some(500_000));
         assert_eq!("42".unit_bytes(), Some(42));
         assert_eq!("10xb".unit_bytes(), None);
+    }
+
+    #[test]
+    fn a_month_or_year_matches_every_day_in_it() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 14)
+            .and_then(|d| d.and_hms_opt(23, 30, 0))
+            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+            .unwrap();
+        let hit = |q: &str| date_matches(&parse_date_cmp(q).unwrap(), Some(day.into()));
+        assert!(hit("2026-09-14") && hit("2026-09") && hit("2026"));
+        assert!(!hit("2026-08") && !hit("2025") && !hit("2026-09-15"));
+        assert!(hit(">2026-09-13") && !hit("<2026-09-14"));
+        assert!(parse_date_cmp("soon").is_none());
+        assert!(parse_date_cmp("2026-13").is_none());
     }
 }
